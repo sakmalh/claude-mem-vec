@@ -75,8 +75,12 @@ npm install
 node src/cli.ts skills push ./my-skills
 ```
 
-No database to run, no daemon to install, no API key. The embedding model
-(~90 MB, all-MiniLM-L6-v2) downloads once on first use.
+**Nothing else to install.** No database server, no API key, no vector service.
+Everything lives in one SQLite file at `~/.claude-mem-vec/memory.db`. The embedding
+model (~90 MB, all-MiniLM-L6-v2) downloads once on first use.
+
+MongoDB is entirely optional — its driver is an optional peer dependency, so a
+default install never downloads it. See [Storage backends](#storage-backends).
 
 ### As a Claude Code plugin
 
@@ -232,10 +236,16 @@ warning: slides is nearly identical to "slides-v2" (distance 0.004)
 
 ## Storage backends
 
-SQLite by default, no setup. Set `CMV_MONGODB_URI` and every command — push, list,
-why, pull, dupes, stats — reads and writes MongoDB instead:
+**SQLite is the default and needs no configuration.** If you never set
+`CMV_MONGODB_URI`, MongoDB is never installed, never imported, and never runs — the
+whole system is one file on disk.
+
+MongoDB exists for one thing SQLite cannot do: **two people sharing one registry.**
+Set `CMV_MONGODB_URI` and every command — push, list, why, pull, dupes, stats —
+reads and writes MongoDB instead:
 
 ```bash
+npm install mongodb             # optional peer, not installed by default
 export CMV_MONGODB_URI='mongodb+srv://…'
 cmv skills push ./my-skills     # lands in MongoDB
 cmv doctor                      # confirms: backend mongodb, vector index native

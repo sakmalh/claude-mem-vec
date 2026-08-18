@@ -21,7 +21,6 @@
   "dependencies": {
     "@huggingface/transformers": "^4.2.0",
     "@modelcontextprotocol/sdk": "^1.30.0",
-    "mongodb": "^7.5.0",
     "sqlite-vec": "0.1.9",
     "zod": "^4.4.3"
   },
@@ -53,5 +52,13 @@
   "repository": {
     "type": "git",
     "url": "git+https://github.com/sakmalh/claude-mem-vec.git"
+  },
+  "peerDependencies": {
+    "mongodb": "^7.0.0"
+  },
+  "peerDependenciesMeta": {
+    "mongodb": {
+      "optional": true
+    }
   }
 }

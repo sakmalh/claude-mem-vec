@@ -1126,8 +1126,20 @@ var SqliteBackend = class {
 };
 
 // src/storage/index.ts
+async function loadMongoBackend() {
+  try {
+    return (await Promise.resolve().then(() => (init_mongo_backend(), mongo_backend_exports))).MongoBackend;
+  } catch (err) {
+    throw new Error(
+      `CMV_MONGODB_URI is set, but the MongoDB driver is not installed.
+It is an optional dependency so the default SQLite install stays small.
+Install it with:  npm install mongodb
+(underlying error: ${err instanceof Error ? err.message.split("\n")[0] : String(err)})`
+    );
+  }
+}
 async function openBackend(embeddingModel, config2 = loadConfig()) {
-  const backend2 = config2.mongoUri ? new (await Promise.resolve().then(() => (init_mongo_backend(), mongo_backend_exports))).MongoBackend(config2.mongoUri, config2.mongoDbName) : new SqliteBackend(config2.dbPath);
+  const backend2 = config2.mongoUri ? new (await loadMongoBackend())(config2.mongoUri, config2.mongoDbName) : new SqliteBackend(config2.dbPath);
   await backend2.init(embeddingModel);
   return backend2;
 }
