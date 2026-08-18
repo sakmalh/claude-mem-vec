@@ -11,6 +11,7 @@ import {
   setEnabled, SkillBodyChangedError, type Scope,
 } from './skills/registry.ts';
 import { findHints } from './skills/hints.ts';
+import { findDuplicates, formatDuplicateWarning } from './skills/duplicates.ts';
 import { importFromClaudeMem } from './db/import-claude-mem.ts';
 import { SqliteBackend } from './storage/sqlite-backend.ts';
 import { searchSkills } from './search/hybrid.ts';
@@ -51,6 +52,7 @@ const USAGE = `cmv — claude-mem-vec
   skills rm <name>
   skills enable|disable <name>
   skills stats             Fetch counts per skill
+  skills dupes             Find skills that say the same thing under different names
 
   import --from-claude-mem [path]
                            Import observations from a claude-mem database.
@@ -90,6 +92,17 @@ async function cmdPush(dirs: string[], flags: Flags): Promise<void> {
       });
       const shadow = res.shadowsGlobal ? '  [shadows a global skill]' : '';
       console.log(`${res.status.padEnd(9)} ${res.name} v${res.version}${shadow}`);
+
+      // Reported after the push, not before: duplicates are worth knowing about but
+      // are never a reason to refuse a legitimate fork or variant.
+      if (res.status !== 'unchanged') {
+        const src = readSkillDir(dir);
+        const vec = (await embedder.embed([`${res.name}\n${src.frontmatter.description}`]))[0];
+        if (vec) {
+          const dupes = await findDuplicates(new SqliteBackend(d), src, vec);
+          if (dupes.length > 0) console.error(formatDuplicateWarning(res.name, dupes));
+        }
+      }
     } catch (err) {
       if (err instanceof SkillBodyChangedError) {
         console.error(`refused   ${basename(dir)}: ${err.message}`);
@@ -127,15 +140,19 @@ async function cmdWhy(prompt: string): Promise<void> {
   if (hints.length === 0) {
     console.log('  no skills pass the relevance gate — nothing would be injected');
   } else {
+    // The gate is one decision for the whole prompt (nearest vector distance);
+    // ranking within it is BM25. Printing the gate distance per row would repeat
+    // the same number and imply a per-skill measurement that does not exist.
+    console.log(`  gate: nearest distance ${hints[0]?.distance?.toFixed(4) ?? 'n/a'} <= ${config.hintMaxDistance}`);
+    console.log('  would inject, ranked by BM25:');
     for (const h of hints) {
-      console.log(`  ${h.name.padEnd(20)} distance=${h.distance?.toFixed(4) ?? '  n/a '}  score=${h.score.toFixed(4)}`);
+      console.log(`    ${h.name.padEnd(20)} score=${h.score.toFixed(4)}`);
     }
   }
   // The rejected tail is what makes the threshold tunable, so show it.
   const v = (await embedder.embed([prompt]))[0] ?? null;
   const all = searchSkills(d, prompt, v, { limit: 8 });
-  console.log(`\n  gate: distance <= ${config.hintMaxDistance}`);
-  console.log('  nearest overall:');
+  console.log('\n  nearest by vector distance (what the gate reads):');
   for (const hit of all.slice(0, 6)) {
     const s = getSkillById(d, hit.id);
     const mark = (hit.distance ?? 1) <= config.hintMaxDistance ? '+' : '-';
@@ -224,6 +241,29 @@ async function main(): Promise<void> {
       if (!s) { console.error(`no skill named ${rest[0]}`); process.exitCode = 1; return; }
       setEnabled(d, s.id, sub === 'enable');
       console.log(`${sub}d ${s.name}`);
+      return;
+    }
+
+    case 'dupes': {
+      const d = db();
+      const backend = new SqliteBackend(d);
+      const skills = await backend.listSkills();
+      let found = 0;
+      for (const s of skills) {
+        const files = await backend.skillFiles(s.id);
+        const src = {
+          frontmatter: { name: s.name, description: s.description, tags: s.tags },
+          body: s.body,
+          files: files.map((f) => ({ path: f.path, content: f.content, encoding: f.encoding })),
+        };
+        const vec = (await embedder.embed([`${s.name}\n${s.description}`]))[0];
+        if (!vec) continue;
+        const dupes = await findDuplicates(backend, src, vec);
+        // Report each pair once.
+        const forward = dupes.filter((w) => w.existing > s.name);
+        if (forward.length > 0) { console.log(formatDuplicateWarning(s.name, forward)); found += forward.length; }
+      }
+      console.log(found === 0 ? 'no duplicates found' : `${found} duplicate pair(s)`);
       return;
     }
 

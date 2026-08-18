@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node \"${CLAUDE_PLUGIN_ROOT}/src/hooks/dispatch.ts\" UserPromptSubmit",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/dist/hooks.js\" UserPromptSubmit",
             "timeout": 10
           }
         ]

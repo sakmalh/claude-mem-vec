@@ -1,7 +1,7 @@
 {
   "name": "claude-mem-vec",
   "version": "0.1.0",
-  "description": "Local single-file vector memory and a semantic skills registry for Claude Code",
+  "description": "Semantic skill registry for Claude Code, in a single SQLite file (or MongoDB)",
   "type": "module",
   "engines": {
     "node": ">=22.5.0"
@@ -10,10 +10,12 @@
     "cmv": "./dist/cli.js"
   },
   "scripts": {
+    "build": "node build.mjs",
+    "prepublishOnly": "npm run check && npm run build",
+    "typecheck": "tsc --noEmit",
     "test": "node --test 'test/unit/*.test.ts' 'test/integration/*.test.ts' 'test/security/*.test.ts'",
     "test:security": "node --test 'test/security/*.test.ts'",
     "eval": "node --test 'test/eval/*.test.ts'",
-    "typecheck": "tsc --noEmit",
     "check": "npm run typecheck && npm test"
   },
   "dependencies": {
@@ -26,6 +28,30 @@
   "license": "MIT",
   "devDependencies": {
     "@types/node": "^26.2.0",
+    "esbuild": "^0.28.2",
     "typescript": "^5.9.3"
+  },
+  "files": [
+    "dist/",
+    "hooks/",
+    ".claude-plugin/",
+    ".mcp.json",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "claude-code",
+    "claude",
+    "plugin",
+    "skills",
+    "vector-search",
+    "sqlite",
+    "sqlite-vec",
+    "mongodb",
+    "rag"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sakmalh/claude-mem-vec.git"
   }
 }
