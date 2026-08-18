@@ -11,6 +11,8 @@ import {
   setEnabled, SkillBodyChangedError, type Scope,
 } from './skills/registry.ts';
 import { findHints } from './skills/hints.ts';
+import { openBackend } from './storage/index.ts';
+import { readToken } from './worker/token.ts';
 import { findDuplicates, formatDuplicateWarning } from './skills/duplicates.ts';
 import { importFromClaudeMem } from './db/import-claude-mem.ts';
 import { SqliteBackend } from './storage/sqlite-backend.ts';
@@ -41,7 +43,9 @@ const db = () => {
   return d;
 };
 
-const USAGE = `cmv — claude-mem-vec
+const VERSION = '0.1.0';
+
+const USAGE = `cmv — claude-mem-vec v${VERSION}
 
   skills push <dir...>     Add or update skills (--scope project --project X --tags a,b --force)
   skills list              List registered skills (--scope --project)
@@ -53,6 +57,9 @@ const USAGE = `cmv — claude-mem-vec
   skills enable|disable <name>
   skills stats             Fetch counts per skill
   skills dupes             Find skills that say the same thing under different names
+
+  doctor                   Check the install: database, model, worker, registry
+  --version                Print the version
 
   import --from-claude-mem [path]
                            Import observations from a claude-mem database.
@@ -112,6 +119,61 @@ async function cmdPush(dirs: string[], flags: Flags): Promise<void> {
   }
 }
 
+/**
+ * The first thing to run when something is wrong. Reports what is actually true
+ * rather than what should be, and never throws — a diagnostic that dies on the
+ * first problem cannot report the rest.
+ */
+async function cmdDoctor(): Promise<void> {
+  const line = (ok: boolean | null, label: string, detail: string): void => {
+    const mark = ok === null ? '·' : ok ? '✓' : '✗';
+    console.log(`  ${mark} ${label.padEnd(22)} ${detail}`);
+  };
+
+  console.log(`cmv v${VERSION}   node ${process.version}\n`);
+  line(null, 'data dir', config.dataDir);
+  line(null, 'backend', config.mongoUri ? `mongodb (${config.mongoDbName})` : `sqlite (${config.dbPath})`);
+
+  let backend: Awaited<ReturnType<typeof openBackend>> | null = null;
+  try {
+    backend = await openBackend(embedder.model, config);
+    const skills = await backend.listSkills();
+    const enabled = skills.filter((s) => s.enabled).length;
+    line(true, 'database', `reachable — ${skills.length} skills (${enabled} enabled)`);
+    line(backend.nativeVectorSearch, 'vector index',
+      backend.nativeVectorSearch ? 'native' : 'in-process scan (no native index)');
+  } catch (err) {
+    line(false, 'database', err instanceof Error ? err.message.slice(0, 60) : String(err));
+  }
+
+  try {
+    const t0 = Date.now();
+    const [v] = await embedder.embed(['health check']);
+    line(!!v, 'embedding model', `${embedder.model} — ${Date.now() - t0}ms, ${v?.length ?? 0} dims`);
+  } catch (err) {
+    line(false, 'embedding model', err instanceof Error ? err.message.slice(0, 60) : String(err));
+  }
+
+  const token = readToken(config.dataDir);
+  if (!token) {
+    line(null, 'worker', 'not started (starts on first prompt)');
+  } else {
+    try {
+      const res = await fetch(`http://${config.workerHost}:${config.workerPort}/health`, {
+        method: 'POST',
+        headers: { 'x-cmv-token': token },
+        signal: AbortSignal.timeout(3000),
+      });
+      line(res.ok, 'worker', res.ok ? `responding on ${config.workerPort}` : `HTTP ${res.status}`);
+    } catch {
+      // A stale token with no listener is the signature of a crashed worker.
+      line(false, 'worker', `not responding on ${config.workerPort} (restarts on next prompt)`);
+    }
+  }
+
+  await backend?.close();
+}
+
 async function cmdImport(flags: Flags): Promise<void> {
   const src =
     typeof flags['from-claude-mem'] === 'string'
@@ -164,7 +226,14 @@ async function main(): Promise<void> {
   const { positional, flags } = parseArgs(process.argv.slice(2));
   const [group, sub, ...rest] = positional;
 
-  if (group === undefined) { console.log(USAGE); return; }
+  // --version/--help arrive as flags; -v/-h stay positional, since parseArgs only
+  // treats a double dash as a flag marker.
+  if (flags['version'] === true || group === '-v') { console.log(VERSION); return; }
+  if (flags['help'] === true || group === '-h' || group === undefined) {
+    console.log(USAGE);
+    return;
+  }
+  if (group === 'doctor') return cmdDoctor();
   if (group === 'import') return cmdImport(flags);
   if (group !== 'skills' || sub === undefined) {
     console.error(`unknown command: ${[group, sub].filter(Boolean).join(' ')}\n`);

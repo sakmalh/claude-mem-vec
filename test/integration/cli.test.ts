@@ -85,6 +85,32 @@ test('a directory with no SKILL.md is reported, not silently ignored', () =>
     assert.match(r.stderr, /no SKILL\.md/);
   }));
 
+test('reports its version on both flag spellings', () =>
+  withDir(async (dir) => {
+    for (const flag of ['--version', '-v']) {
+      const r = await cmv(dir, flag);
+      assert.equal(r.code, 0, flag);
+      assert.match(r.stdout.trim(), /^\d+\.\d+\.\d+$/, `${flag} should print just the version`);
+    }
+  }));
+
+test('help is available and does not read as an error', () =>
+  withDir(async (dir) => {
+    for (const flag of ['--help', '-h']) {
+      const r = await cmv(dir, flag);
+      assert.equal(r.code, 0, flag);
+      assert.match(r.stdout, /cmv — claude-mem-vec/);
+    }
+  }));
+
+test('doctor reports on a fresh install without throwing', () =>
+  withDir(async (dir) => {
+    const r = await cmv(dir, 'doctor');
+    assert.equal(r.code, 0, 'doctor must survive an unconfigured install');
+    assert.match(r.stdout, /database\s+reachable/);
+    assert.match(r.stdout, /worker/);
+  }));
+
 test('listing an empty registry says so', () =>
   withDir(async (dir) => {
     const r = await cmv(dir, 'skills', 'list');

@@ -82,6 +82,26 @@ const server = createServer((req, res) => {
   })();
 });
 
+/**
+ * Losing the port is the normal outcome of a race, not an error.
+ *
+ * Every hook that cannot reach the worker tries to start one, and the model takes
+ * a couple of seconds to load — so a burst of prompts spawns several workers and
+ * all but one lose. Without this they die on an unhandled EADDRINUSE and dump a
+ * stack trace per prompt. The winner is already serving, so the right move is to
+ * exit quietly.
+ */
+server.on('error', (err: NodeJS.ErrnoException) => {
+  if (err.code === 'EADDRINUSE') {
+    process.stderr.write(`claude-mem-vec: worker already running on ${config.workerPort}\n`);
+    void backend.close();
+    process.exit(0);
+  }
+  process.stderr.write(`claude-mem-vec: worker failed to start: ${err.message}\n`);
+  void backend.close();
+  process.exit(1);
+});
+
 server.listen(config.workerPort, config.workerHost, () => {
   mkdirSync(config.dataDir, { recursive: true, mode: 0o700 });
   writeFileSync(join(config.dataDir, 'worker.pid'), String(process.pid), { mode: 0o600 });

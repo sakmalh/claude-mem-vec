@@ -87,3 +87,22 @@ Confirmed present in driver 7.x; the plan had flagged it as needing verification
 
 Both backends L2-normalise at write time, so cosine reduces to a dot product and the
 in-process fallback stays cheap.
+
+## Scale
+
+Measured with synthetic registries (`spike/scale.mjs`), SQLite backend, full
+`findHints` including the gate:
+
+| skills | findHints p50 | gate (`nearestSkillDistance`) | lexical rank |
+|---|---|---|---|
+| 500 | 1 ms | 0.7 ms | 0.7 ms |
+| 2,000 | 2 ms | 2.9 ms | 1.9 ms |
+| 10,000 | 10 ms | 10.8 ms | 9.3 ms |
+
+Linear, because `vec0` brute-forces rather than using an approximate index — and
+irrelevant at any realistic size. The hook budget is 3 seconds; a ten-thousand-skill
+registry answers in ten milliseconds.
+
+This is the concrete version of the argument for not running a dedicated vector
+database: an ANN index earns its keep at millions of vectors, and a skill registry
+is three orders of magnitude short of that.
