@@ -1,7 +1,7 @@
 {
   "name": "claude-mem-vec",
   "version": "0.1.0",
-  "description": "Semantic skill registry for Claude Code, in a single SQLite file (or MongoDB)",
+  "description": "Semantic skill registry for Claude Code, in a single SQLite file",
   "type": "module",
   "engines": {
     "node": ">=22.5.0"
@@ -46,19 +46,10 @@
     "vector-search",
     "sqlite",
     "sqlite-vec",
-    "mongodb",
     "rag"
   ],
   "repository": {
     "type": "git",
     "url": "git+https://github.com/sakmalh/claude-mem-vec.git"
-  },
-  "peerDependencies": {
-    "mongodb": "^7.0.0"
-  },
-  "peerDependenciesMeta": {
-    "mongodb": {
-      "optional": true
-    }
   }
 }

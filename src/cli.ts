@@ -35,11 +35,7 @@ function parseArgs(argv: readonly string[]): { positional: string[]; flags: Flag
   return { positional, flags };
 }
 
-/**
- * Opens whichever backend is configured. Every command goes through this: routing
- * writes to SQLite while the worker reads MongoDB produced a split-brain registry
- * that returned no hints and reported no error.
- */
+/** Opens the registry. Every command goes through this, so there is one code path. */
 const open = (): Promise<StorageBackend> => openBackend(embedder.model, config);
 
 const VERSION = '0.1.0';
@@ -160,7 +156,7 @@ async function cmdDoctor(): Promise<void> {
 
   console.log(`cmv v${VERSION}   node ${process.version}\n`);
   line(null, 'data dir', config.dataDir);
-  line(null, 'backend', config.mongoUri ? `mongodb (${config.mongoDbName})` : `sqlite (${config.dbPath})`);
+  line(null, 'database', config.dbPath);
 
   let backend: StorageBackend | null = null;
   try {
@@ -208,9 +204,6 @@ async function cmdImport(flags: Flags): Promise<void> {
       ? flags['from-claude-mem']
       : join(homedir(), '.claude-mem', 'claude-mem.db');
 
-  if (config.mongoUri) {
-    throw new Error('cmv import reads and writes the local SQLite database; unset CMV_MONGODB_URI to run it');
-  }
   console.log(`importing from ${src}`);
   const localDb = openDb(config.dbPath);
   const stats = await importFromClaudeMem(localDb, embedder, src, {

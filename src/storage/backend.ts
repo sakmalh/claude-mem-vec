@@ -4,17 +4,19 @@ import type { SkillSource } from '../skills/read.ts';
 /**
  * The seam between the registry and its store.
  *
- * Extracted from the working SQLite implementation rather than designed up front,
- * so the shapes below are the ones the callers already needed.
+ * One implementation, deliberately. It survives as an interface because it keeps
+ * every SQL statement inside src/db and src/storage, and lets findHints and the
+ * duplicate check be tested against a contract rather than a schema. A second
+ * backend (MongoDB) was built against it and then removed — SQLite does the job
+ * with no server, so the second store was cost without benefit.
  *
- * Note what is *not* here: a `search` that fuses arms. Measurement showed the two
- * arms are good at different jobs, so a backend exposes them separately and the
- * caller composes them — the vector arm gates, the lexical arm ranks
- * (docs/arm-roles.md). A single fused `search` would force every backend to
- * reimplement a policy that belongs above them.
+ * Note what is *not* here: a `search` that fuses the two arms. Measurement showed
+ * each arm is good at a different job, so the store exposes them separately and
+ * the caller composes them — the vector arm gates, the lexical arm ranks
+ * (docs/arm-roles.md).
  */
 export interface StorageBackend {
-  readonly kind: 'sqlite' | 'mongo';
+  readonly kind: 'sqlite';
 
   /** True when the store can rank vectors itself; false means brute force in-process. */
   readonly nativeVectorSearch: boolean;
@@ -50,20 +52,10 @@ export interface StorageBackend {
    * every vector is invalid.
    */
   replaceVector(id: SkillId, vector: Float32Array, embeddingModel: string): Promise<void>;
-
-  /**
-   * Blocks until a just-written skill is visible to vector ranking.
-   *
-   * SQLite's vec0 is immediately consistent and this is a no-op. Atlas Search
-   * indexes asynchronously — measured at roughly one second — so a skill pushed a
-   * moment ago is briefly unfindable. Callers that write then immediately read
-   * (the CLI, the test suite) must go through this; a plain hint lookup need not.
-   */
-  waitForVectorConsistency(id: SkillId, timeoutMs?: number): Promise<boolean>;
 }
 
-/** SQLite uses integer rowids, MongoDB uses ObjectId strings. */
-export type SkillId = number | string;
+/** SQLite rowid. Kept as a named type so callers do not assume a numeric shape. */
+export type SkillId = number;
 
 export interface ScoredId {
   readonly id: SkillId;

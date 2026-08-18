@@ -670,7 +670,13 @@
         </table>
       </div>
       <p>
-        The bottom four exist because a <b>memory pipeline</b> was designed and then cut. It was
+        There is one store, deliberately. A MongoDB backend was built against the same
+        interface, tested against a live Atlas <code>$vectorSearch</code> index, and then
+        removed: it bought only a registry two people share, and cost a server, a 4.4 MB
+        driver, and a class of “which store am I writing to” bug.
+      </p>
+      <p>
+        The bottom four tables exist because a <b>memory pipeline</b> was designed and then cut. It was
         measured against a keyword-only baseline on 1,006 real observations and lost, so it was
         never wired up. The tables and the importer remain so the evaluation stays reproducible —
         that’s what <code>cmv import --from-claude-mem</code> and <code>npm run eval</code> are for.
@@ -691,8 +697,8 @@
         <div class="mod"><h4>skills/hints.ts</h4><p>The read path’s brain: <code>findHints()</code> gates then ranks, and <code>renderHintBlock()</code> formats the injection.</p></div>
         <div class="mod"><h4>skills/duplicates.ts</h4><p>Content identity ignoring the name, plus near-duplicate detection by vector distance.</p></div>
         <div class="mod"><h4>safety/*.ts</h4><p>Four pure modules: path validation, FTS query escaping, injection sanitizing, secret redaction. No I/O, heavily tested.</p></div>
-        <div class="mod"><h4>storage/backend.ts</h4><p>The <code>StorageBackend</code> interface — the seam that lets SQLite and MongoDB be swapped.</p></div>
-        <div class="mod"><h4>storage/*-backend.ts</h4><p>Two implementations, one test suite. Mongo detects <code>$vectorSearch</code> and falls back to in-process scoring.</p></div>
+        <div class="mod"><h4>storage/backend.ts</h4><p>The <code>StorageBackend</code> contract. One implementation, kept as a seam so all SQL stays in <code>db/</code> and <code>storage/</code>.</p></div>
+        <div class="mod"><h4>storage/sqlite-backend.ts</h4><p>The store. Upsert, lookup, lexical rank, vector rank, and the gate's nearest-distance query.</p></div>
         <div class="mod"><h4>worker/server.ts</h4><p>Localhost HTTP daemon. Token auth, Origin/Host checks, body caps, graceful port-race exit.</p></div>
         <div class="mod"><h4>hooks/dispatch.ts</h4><p>The hook entrypoint. Reads stdin, posts to the worker, and always emits valid JSON on stdout.</p></div>
         <div class="mod"><h4>mcp/server.ts</h4><p>Two MCP tools over stdio: <code>search_skills</code> and <code>get_skill</code>.</p></div>
@@ -829,11 +835,10 @@
 
       <h3>If something looks wrong</h3>
       <p>
-        Run <code>cmv doctor</code>. It reports the data directory, which backend is active, whether
-        the database opens, whether the vector index is native or falling back to an in-process
-        scan, embedding-model latency, and whether the worker is responding — distinguishing
-        “not started yet” from “started and dead”. It never throws, because a diagnostic that dies
-        on the first problem can’t report the rest.
+        Run <code>cmv doctor</code>. It reports the data directory, the database path, whether the
+        database opens and how many skills it holds, embedding-model latency, and whether the
+        worker is responding — distinguishing “not started yet” from “started and dead”. It never
+        throws, because a diagnostic that dies on the first problem can’t report the rest.
       </p>
     </section>
 
@@ -841,7 +846,7 @@
 
   <footer>
     claude-mem-vec · architecture reference · generated from the source at commit time.
-    Deeper write-ups live in <code>docs/</code>: arm-roles, threshold-calibration, backends,
+    Deeper write-ups live in <code>docs/</code>: arm-roles, threshold-calibration, storage,
     security, retrieval-evaluation, phase0-spikes.
   </footer>
 

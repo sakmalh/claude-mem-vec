@@ -26,9 +26,6 @@ export interface Config {
   readonly hintLimit: number;
   readonly hintMaxDistance: number;
   readonly excludedProjects: readonly string[];
-  /** When set, the registry lives in MongoDB instead of the local SQLite file. */
-  readonly mongoUri: string | undefined;
-  readonly mongoDbName: string;
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
@@ -47,8 +44,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     hintLimit: int(env['CMV_SKILL_HINT_LIMIT'], DEFAULT_HINT_LIMIT),
     hintMaxDistance: Number(env['CMV_SKILL_HINT_THRESHOLD'] ?? DEFAULT_MAX_DISTANCE),
     excludedProjects: list(env['CMV_EXCLUDED_PROJECTS'], []),
-    mongoUri: env['CMV_MONGODB_URI'],
-    mongoDbName: env['CMV_MONGODB_DB'] ?? 'claude_mem_vec',
   };
 }
 

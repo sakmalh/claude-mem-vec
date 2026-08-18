@@ -58,7 +58,7 @@ export class SkillBodyChangedError extends Error {
 const embeddingTextFor = (name: string, description: string): string =>
   `${name}\n${description}`;
 
-/** The one definition; MongoBackend imports it so both stores agree on identity. */
+/** Content identity for a skill, including its attachments. */
 export const skillChecksum = (src: SkillSource): string => {
   const h = createHash('sha256').update(src.body);
   for (const f of src.files) h.update(f.path).update(f.content);

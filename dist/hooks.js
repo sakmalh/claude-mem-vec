@@ -45,9 +45,7 @@ function loadConfig(env = process.env) {
     contextObservations: int(env["CMV_CONTEXT_OBSERVATIONS"], 30),
     hintLimit: int(env["CMV_SKILL_HINT_LIMIT"], DEFAULT_HINT_LIMIT),
     hintMaxDistance: Number(env["CMV_SKILL_HINT_THRESHOLD"] ?? DEFAULT_MAX_DISTANCE),
-    excludedProjects: list(env["CMV_EXCLUDED_PROJECTS"], []),
-    mongoUri: env["CMV_MONGODB_URI"],
-    mongoDbName: env["CMV_MONGODB_DB"] ?? "claude_mem_vec"
+    excludedProjects: list(env["CMV_EXCLUDED_PROJECTS"], [])
   };
 }
 var projectFromCwd = (cwd) => cwd.split(/[\\/]/).filter(Boolean).pop() ?? "unknown";

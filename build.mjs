@@ -8,11 +8,11 @@ mkdirSync('dist', { recursive: true });
  * only about distribution: one file per entry point, no dependency on the consumer
  * having a TS-aware Node.
  *
- * sqlite-vec, mongodb and @huggingface/transformers stay external — they carry
- * native binaries and platform-specific optional dependencies that a bundler
- * cannot inline correctly.
+ * sqlite-vec and @huggingface/transformers stay external — they carry native
+ * binaries and platform-specific optional dependencies that a bundler cannot
+ * inline correctly.
  */
-const EXTERNAL = ['sqlite-vec', 'mongodb', '@huggingface/transformers', '@modelcontextprotocol/sdk', 'zod'];
+const EXTERNAL = ['sqlite-vec', '@huggingface/transformers', '@modelcontextprotocol/sdk', 'zod'];
 
 // The CLI, MCP server and hook entrypoints already carry a shebang in source, so
 // esbuild must not add its own — two shebangs is a syntax error on line 2.

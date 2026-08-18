@@ -47,7 +47,7 @@ becomes live.
 
 ## What the tests actually cover
 
-63 of the 168 tests are security regression tests, in `test/security/`. They were
+63 of the 167 tests are security regression tests, in `test/security/`. They were
 each checked against a deliberately broken implementation first — a naive
 `path.includes('..')` guard misses 6 of the 8 hostile paths in the traversal
 suite, which is how you know the assertions do work rather than restate the fix.

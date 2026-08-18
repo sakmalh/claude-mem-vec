@@ -147,8 +147,4 @@ export class SqliteBackend implements StorageBackend {
     });
   }
 
-  /** vec0 writes inside the same transaction as the row, so there is nothing to wait for. */
-  async waitForVectorConsistency(): Promise<boolean> {
-    return true;
-  }
 }

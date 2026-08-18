@@ -38,7 +38,7 @@ held-out prompts, with zero false positives on unrelated prompts.**
 - [How it works](#how-it-works)
 - [Commands](#commands)
 - [Duplicate detection](#duplicate-detection)
-- [Storage backends](#storage-backends)
+- [Storage](#storage)
 - [Configuration](#configuration)
 - [Security](#security)
 - [Testing](#testing)
@@ -78,9 +78,6 @@ node src/cli.ts skills push ./my-skills
 **Nothing else to install.** No database server, no API key, no vector service.
 Everything lives in one SQLite file at `~/.claude-mem-vec/memory.db`. The embedding
 model (~90 MB, all-MiniLM-L6-v2) downloads once on first use.
-
-MongoDB is entirely optional — its driver is an optional peer dependency, so a
-default install never downloads it. See [Storage backends](#storage-backends).
 
 ### As a Claude Code plugin
 
@@ -234,39 +231,21 @@ warning: slides is nearly identical to "slides-v2" (distance 0.004)
 1 duplicate pair(s)
 ```
 
-## Storage backends
+## Storage
 
-**SQLite is the default and needs no configuration.** If you never set
-`CMV_MONGODB_URI`, MongoDB is never installed, never imported, and never runs — the
-whole system is one file on disk.
+One SQLite file holds the documents, the FTS5 index and the vectors, so a write is
+a single transaction and retrieval is a single query. No server, no second store to
+drift out of sync, no configuration.
 
-MongoDB exists for one thing SQLite cannot do: **two people sharing one registry.**
-Set `CMV_MONGODB_URI` and every command — push, list, why, pull, dupes, stats —
-reads and writes MongoDB instead:
+It also scales further than a skill registry ever needs: 10,000 skills still return
+hints in 10 ms against a 3-second hook budget. That is the concrete reason there is
+no dedicated vector database here — an ANN index earns its keep at millions of
+vectors, three orders of magnitude past this.
 
-```bash
-npm install mongodb             # optional peer, not installed by default
-export CMV_MONGODB_URI='mongodb+srv://…'
-cmv skills push ./my-skills     # lands in MongoDB
-cmv doctor                      # confirms: backend mongodb, vector index native
-```
-
-Two people pointing at the same cluster share one registry. `cmv import` is the
-exception and stays local — it is SQLite-to-SQLite maintenance, and says so rather
-than writing to the wrong store.
-
-| | SQLite (default) | MongoDB |
-|---|---|---|
-| Setup | none | connection string |
-| Vector search | `sqlite-vec` `vec0` | `$vectorSearch` (Atlas) or in-process |
-| Lexical | FTS5, BM25 | `$text`, TF-IDF |
-| Consistency | immediate | ~1 s indexing lag on Atlas |
-| Shared across machines | no | yes |
-
-One test suite runs against both and is green on both — 29 parity assertions,
-including a live `$vectorSearch` index. Differences are documented in
-[`docs/backends.md`](docs/backends.md), including the Atlas Search indexing lag and
-why `disable` waits for it.
+A MongoDB backend was built, tested against a live Atlas `$vectorSearch` index, and
+then removed: it bought only a shared registry, cost a server and a 4.4 MB driver,
+and introduced a whole class of "which store am I talking to" bug.
+[`docs/storage.md`](docs/storage.md) has the reasoning and the numbers.
 
 ## Configuration
 
@@ -276,8 +255,6 @@ All optional. The defaults require no setup.
 |---|---|---|
 | `CMV_DATA_DIR` | `~/.claude-mem-vec` | Where the database and worker token live |
 | `CMV_DB_PATH` | `$CMV_DATA_DIR/memory.db` | Database file |
-| `CMV_MONGODB_URI` | unset | Use MongoDB instead of SQLite |
-| `CMV_MONGODB_DB` | `claude_mem_vec` | Mongo database name |
 | `CMV_WORKER_PORT` | `37711` | claude-mem holds 37700, so these coexist |
 | `CMV_SKILL_HINT_THRESHOLD` | `0.78` | Max cosine distance before hinting anything |
 | `CMV_SKILL_HINT_LIMIT` | `3` | Maximum hints per prompt |
@@ -322,9 +299,6 @@ assessment and how to re-verify it yourself.
 npm run check    # typecheck + full suite
 npm test         # unit + integration + security (no model download)
 npm run eval     # retrieval quality — downloads the embedding model
-
-# add MongoDB parity coverage (docs/backends.md has the Docker one-liner)
-CMV_TEST_MONGODB_URI='mongodb://…' npm test
 ```
 
 The suite is `node:test` — no test framework dependency. Unit and integration tests
@@ -354,7 +328,7 @@ Reproduce with `cmv import --from-claude-mem` then `npm run eval`.
 |---|---|
 | [`docs/arm-roles.md`](docs/arm-roles.md) | Why gating and ranking use different arms |
 | [`docs/threshold-calibration.md`](docs/threshold-calibration.md) | How 0.78 was measured |
-| [`docs/backends.md`](docs/backends.md) | SQLite vs MongoDB, and the differences found |
+| [`docs/storage.md`](docs/storage.md) | What's in the file, scale numbers, why not MongoDB |
 | [`docs/security.md`](docs/security.md) | Threat model and findings S1–S8 |
 | [`docs/retrieval-evaluation.md`](docs/retrieval-evaluation.md) | The Part B evaluation and its verdict |
 | [`docs/phase0-spikes.md`](docs/phase0-spikes.md) | Early spikes, and two SQLite traps worth knowing |

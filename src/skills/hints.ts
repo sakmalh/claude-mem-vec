@@ -42,8 +42,8 @@ export const DEFAULT_HINT_LIMIT = 3;
  * So the vector arm decides *whether* to say anything and the lexical arm decides
  * *what* to say: 10/10 with no false positives, where fusing them scored 8/10.
  *
- * Takes a StorageBackend rather than a database handle, so the same policy runs
- * unchanged against SQLite or MongoDB.
+ * Takes a StorageBackend rather than a database handle, so the policy is testable
+ * against a contract instead of a schema.
  */
 export async function findHints(
   backend: StorageBackend,

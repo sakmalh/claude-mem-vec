@@ -1,43 +1,290 @@
 #!/usr/bin/env node
-var __defProp = Object.defineProperty;
-var __getOwnPropNames = Object.getOwnPropertyNames;
-var __esm = (fn, res, err) => function __init() {
-  if (err) throw err[0];
+
+// src/cli.ts
+import { readdirSync as readdirSync2, existsSync as existsSync3, statSync } from "node:fs";
+import { basename, join as join4, resolve as resolve2 } from "node:path";
+import { homedir as homedir2 } from "node:os";
+
+// src/config.ts
+import { homedir } from "node:os";
+import { join } from "node:path";
+
+// src/safety/sanitize.ts
+var HINT_BLOCK_TAG = "available-skills";
+var FENCE = new RegExp(`<\\s*/?\\s*${HINT_BLOCK_TAG}\\s*/?\\s*>`, "gi");
+function sanitizeForInjection(raw, maxLength = 200) {
+  const flattened = raw.replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ").replace(/[\u202a-\u202e\u2066-\u2069]/g, "").replace(FENCE, "[tag removed]").replace(/\s+/g, " ").trim();
+  return flattened.length <= maxLength ? flattened : flattened.slice(0, maxLength - 1).trimEnd() + "\u2026";
+}
+
+// src/skills/hints.ts
+var DEFAULT_MAX_DISTANCE = 0.78;
+var DEFAULT_HINT_LIMIT = 3;
+async function findHints(backend, embedder2, prompt, opts = {}) {
+  const limit = Math.min(opts.limit ?? DEFAULT_HINT_LIMIT, 10);
+  const maxDistance = opts.maxDistance ?? DEFAULT_MAX_DISTANCE;
+  let vector = null;
   try {
-    return fn && (res = (0, fn[__getOwnPropNames(fn)[0]])(fn = 0)), res;
-  } catch (e) {
-    throw err = [e], e;
+    vector = (await embedder2.embed([prompt]))[0] ?? null;
+  } catch {
+    vector = null;
+  }
+  if (!vector) return [];
+  const nearest = await backend.nearestSkillDistance(vector);
+  if (nearest === null || nearest > maxDistance) return [];
+  const lexical = await backend.lexicalSkillRank(prompt, limit * 4);
+  const candidates = lexical.length > 0 ? lexical : await backend.vectorSkillRank(vector, limit * 4);
+  const globalNames = new Set((await backend.listSkills({ scope: "global" })).map((s) => s.name));
+  const seen = /* @__PURE__ */ new Set();
+  const hints = [];
+  for (const c of candidates) {
+    const skill = await backend.getSkillById(c.id);
+    if (!skill || !skill.enabled) continue;
+    if (seen.has(skill.name)) continue;
+    if (skill.scope === "project" && skill.project !== (opts.project ?? null)) continue;
+    seen.add(skill.name);
+    hints.push({
+      name: sanitizeForInjection(skill.name, 64),
+      description: sanitizeForInjection(skill.description, 200),
+      score: c.score,
+      distance: c.distance ?? nearest,
+      shadowsGlobal: skill.scope === "project" && globalNames.has(skill.name),
+      untrusted: skill.sourceType !== "local"
+    });
+    if (hints.length >= limit) break;
+  }
+  return hints;
+}
+
+// src/config.ts
+var int = (v, fallback) => {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : fallback;
+};
+var list = (v, fallback) => v === void 0 ? fallback : v.split(",").map((s) => s.trim()).filter(Boolean);
+var DEFAULT_SKIP_TOOLS = [
+  "ListMcpResourcesTool",
+  "SlashCommand",
+  "Skill",
+  "TodoWrite",
+  "AskUserQuestion"
+];
+function loadConfig(env = process.env) {
+  const dataDir = env["CMV_DATA_DIR"] ?? join(homedir(), ".claude-mem-vec");
+  return {
+    dataDir,
+    dbPath: env["CMV_DB_PATH"] ?? join(dataDir, "memory.db"),
+    // Haiku: this runs on every tool call, so the cost profile rules. Override with
+    // CMV_MODEL (e.g. claude-opus-5) if you would rather pay for richer summaries.
+    model: env["CMV_MODEL"] ?? "claude-haiku-4-5",
+    // 37711, because claude-mem holds 37700 and both may run side by side.
+    workerPort: int(env["CMV_WORKER_PORT"], 37711),
+    workerHost: "127.0.0.1",
+    skipTools: list(env["CMV_SKIP_TOOLS"], DEFAULT_SKIP_TOOLS),
+    contextObservations: int(env["CMV_CONTEXT_OBSERVATIONS"], 30),
+    hintLimit: int(env["CMV_SKILL_HINT_LIMIT"], DEFAULT_HINT_LIMIT),
+    hintMaxDistance: Number(env["CMV_SKILL_HINT_THRESHOLD"] ?? DEFAULT_MAX_DISTANCE),
+    excludedProjects: list(env["CMV_EXCLUDED_PROJECTS"], [])
+  };
+}
+var projectFromCwd = (cwd) => cwd.split(/[\\/]/).filter(Boolean).pop() ?? "unknown";
+
+// src/embed/index.ts
+var EMBEDDING_MODEL = "Xenova/all-MiniLM-L6-v2";
+var EMBEDDING_DIM = 384;
+
+// src/embed/local.ts
+var LocalEmbeddingProvider = class {
+  model = EMBEDDING_MODEL;
+  dim = EMBEDDING_DIM;
+  #extractor = null;
+  #load() {
+    this.#extractor ??= import("@huggingface/transformers").then(
+      (m) => m.pipeline("feature-extraction", EMBEDDING_MODEL)
+    );
+    return this.#extractor;
+  }
+  /** Warm the model without embedding anything, so the first real call is fast. */
+  async warmup() {
+    await this.#load();
+  }
+  async embed(texts) {
+    if (texts.length === 0) return [];
+    const extractor = await this.#load();
+    const out = await extractor(texts, { pooling: "mean", normalize: true });
+    return out.tolist().map((v) => {
+      if (v.length !== EMBEDDING_DIM) {
+        throw new Error(`Expected ${EMBEDDING_DIM} dims, got ${v.length}`);
+      }
+      return Float32Array.from(v);
+    });
   }
 };
-var __export = (target, all) => {
-  for (var name in all)
-    __defProp(target, name, { get: all[name], enumerable: true });
+
+// src/skills/read.ts
+import { readFileSync, readdirSync, lstatSync } from "node:fs";
+import { join as join2, relative, sep as sep2 } from "node:path";
+
+// src/safety/paths.ts
+import { isAbsolute, normalize, resolve, sep } from "node:path";
+var UnsafePathError = class extends Error {
+  path;
+  constructor(path, reason) {
+    super(`Unsafe skill file path ${JSON.stringify(path)}: ${reason}`);
+    this.name = "UnsafePathError";
+    this.path = path;
+  }
 };
+function assertSafeRelativePath(p) {
+  if (p.length === 0) throw new UnsafePathError(p, "empty");
+  if (p.length > 255) throw new UnsafePathError(p, "too long");
+  if (/%[0-9a-f]{2}/i.test(p)) throw new UnsafePathError(p, "percent-encoded");
+  if (p.includes("\0")) throw new UnsafePathError(p, "null byte");
+  if (isAbsolute(p) || p.startsWith("/") || p.startsWith("\\")) {
+    throw new UnsafePathError(p, "absolute");
+  }
+  if (/^[a-z]:/i.test(p)) throw new UnsafePathError(p, "windows drive letter");
+  const segments = p.split(/[\\/]/);
+  if (segments.includes("..")) throw new UnsafePathError(p, "parent traversal");
+  if (segments.some((s) => s === "" || s === ".")) {
+    throw new UnsafePathError(p, "empty or dot segment");
+  }
+  if (normalize(p) !== p.split("\\").join("/")) {
+    throw new UnsafePathError(p, "not normalized");
+  }
+  return p;
+}
+function resolveWithin(destDir, relPath) {
+  assertSafeRelativePath(relPath);
+  const base = resolve(destDir);
+  const full = resolve(base, relPath);
+  if (full !== base && !full.startsWith(base + sep)) {
+    throw new UnsafePathError(relPath, `escapes ${base}`);
+  }
+  return full;
+}
+
+// src/skills/frontmatter.ts
+var FrontmatterError = class extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "FrontmatterError";
+  }
+};
+function parseFrontmatter(source) {
+  const text = source.replace(/^﻿/, "");
+  const match = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(text);
+  if (!match) throw new FrontmatterError("SKILL.md must begin with a --- frontmatter block");
+  const fields = parseBlock(match[1]);
+  const name = fields.get("name")?.trim();
+  const description = fields.get("description")?.trim();
+  if (!name) throw new FrontmatterError('frontmatter is missing "name"');
+  if (!description) throw new FrontmatterError('frontmatter is missing "description"');
+  if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(name)) {
+    throw new FrontmatterError(
+      `invalid skill name ${JSON.stringify(name)}: use lowercase letters, digits and hyphens (max 64)`
+    );
+  }
+  const rawTags = fields.get("tags")?.trim() ?? "";
+  const tags = rawTags.replace(/^\[|\]$/g, "").split(",").map((t) => t.trim().replace(/^["']|["']$/g, "")).filter(Boolean);
+  return { name, description, tags };
+}
+function parseBlock(block) {
+  const fields = /* @__PURE__ */ new Map();
+  const lines = block.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.trim() === "" || line.trimStart().startsWith("#")) continue;
+    const kv = /^([A-Za-z0-9_-]+):[ \t]*(.*)$/.exec(line);
+    if (!kv) continue;
+    const key = kv[1];
+    let value = kv[2];
+    if (value === "|" || value === ">" || value === "|-" || value === ">-") {
+      const folded = value.startsWith(">");
+      const parts = [];
+      while (i + 1 < lines.length && /^\s+\S/.test(lines[i + 1])) {
+        parts.push(lines[++i].trim());
+      }
+      value = parts.join(folded ? " " : "\n");
+    } else if (value.startsWith('"') && value.endsWith('"') && value.length > 1 || value.startsWith("'") && value.endsWith("'") && value.length > 1) {
+      value = value.slice(1, -1).replace(/\\"/g, '"').replace(/\\n/g, "\n");
+    }
+    fields.set(key, value);
+  }
+  return fields;
+}
 
 // src/skills/limits.ts
-var LIMITS;
-var init_limits = __esm({
-  "src/skills/limits.ts"() {
-    "use strict";
-    LIMITS = {
-      bodyBytes: 512 * 1024,
-      fileBytes: 2 * 1024 * 1024,
-      totalBytes: 8 * 1024 * 1024,
-      fileCount: 100,
-      descriptionChars: 2e3,
-      retainedVersions: 20
-    };
+var LIMITS = {
+  bodyBytes: 512 * 1024,
+  fileBytes: 2 * 1024 * 1024,
+  totalBytes: 8 * 1024 * 1024,
+  fileCount: 100,
+  descriptionChars: 2e3,
+  retainedVersions: 20
+};
+
+// src/skills/read.ts
+var SKIP_DIRS = /* @__PURE__ */ new Set([".git", "node_modules", "__pycache__", ".DS_Store"]);
+function isProbablyText(buf) {
+  const sample = buf.subarray(0, 8e3);
+  if (sample.includes(0)) return false;
+  return Buffer.from(sample.toString("utf8"), "utf8").equals(sample);
+}
+function readSkillDir(dir) {
+  const body = readFileSync(join2(dir, "SKILL.md"), "utf8");
+  const frontmatter = parseFrontmatter(body);
+  if (Buffer.byteLength(body) > LIMITS.bodyBytes) {
+    throw new Error(`SKILL.md exceeds ${LIMITS.bodyBytes} bytes`);
   }
-});
+  if (frontmatter.description.length > LIMITS.descriptionChars) {
+    throw new Error(`description exceeds ${LIMITS.descriptionChars} characters`);
+  }
+  const files = [];
+  let total = Buffer.byteLength(body);
+  const walk = (current) => {
+    for (const entry of readdirSync(current, { withFileTypes: true })) {
+      if (SKIP_DIRS.has(entry.name)) continue;
+      const abs = join2(current, entry.name);
+      if (lstatSync(abs).isSymbolicLink()) {
+        throw new Error(`Refusing to follow symlink in skill directory: ${relative(dir, abs)}`);
+      }
+      if (entry.isDirectory()) {
+        walk(abs);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      const rel = relative(dir, abs).split(sep2).join("/");
+      if (rel === "SKILL.md") continue;
+      assertSafeRelativePath(rel);
+      const content = readFileSync(abs);
+      if (content.byteLength > LIMITS.fileBytes) {
+        throw new Error(`${rel} exceeds ${LIMITS.fileBytes} bytes`);
+      }
+      total += content.byteLength;
+      if (total > LIMITS.totalBytes) throw new Error(`skill exceeds ${LIMITS.totalBytes} bytes in total`);
+      if (files.length >= LIMITS.fileCount) throw new Error(`skill exceeds ${LIMITS.fileCount} files`);
+      files.push({ path: rel, content, encoding: isProbablyText(content) ? "utf8" : "base64" });
+    }
+  };
+  walk(dir);
+  files.sort((a, b) => a.path.localeCompare(b.path));
+  return { frontmatter, body, files };
+}
+
+// src/skills/registry.ts
+import { createHash } from "node:crypto";
+
+// src/db/open.ts
+import { DatabaseSync } from "node:sqlite";
+import { chmodSync, mkdirSync } from "node:fs";
+import { dirname } from "node:path";
+import * as sqliteVec from "sqlite-vec";
 
 // src/db/schema.ts
-var SCHEMA_VERSION, EMBEDDING_DIM2, V1, VEC_TABLES, MIGRATIONS;
-var init_schema = __esm({
-  "src/db/schema.ts"() {
-    "use strict";
-    SCHEMA_VERSION = 1;
-    EMBEDDING_DIM2 = 384;
-    V1 = `
+var SCHEMA_VERSION = 1;
+var EMBEDDING_DIM2 = 384;
+var V1 = `
 CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
 
 CREATE TABLE sessions (
@@ -210,7 +457,7 @@ CREATE UNIQUE INDEX ux_queue_tool ON queue(session_id, tool_use_id)
   WHERE tool_use_id IS NOT NULL;
 CREATE INDEX ix_queue_claim ON queue(status, created_at_epoch);
 `;
-    VEC_TABLES = `
+var VEC_TABLES = `
 CREATE VIRTUAL TABLE IF NOT EXISTS observations_vec USING vec0(
   observation_id INTEGER PRIMARY KEY,
   project TEXT PARTITION KEY,
@@ -220,15 +467,10 @@ CREATE VIRTUAL TABLE IF NOT EXISTS skills_vec USING vec0(
   skill_id INTEGER PRIMARY KEY,
   embedding FLOAT[${EMBEDDING_DIM2}] distance_metric=cosine);
 `;
-    MIGRATIONS = [V1];
-  }
-});
+var MIGRATIONS = [V1];
 
 // src/db/open.ts
-import { DatabaseSync } from "node:sqlite";
-import { chmodSync, mkdirSync } from "node:fs";
-import { dirname } from "node:path";
-import * as sqliteVec from "sqlite-vec";
+var rowid = (n) => BigInt(n);
 function transaction(db, fn) {
   db.exec("BEGIN IMMEDIATE");
   try {
@@ -304,17 +546,25 @@ function assertEmbeddingModel(db, model) {
     );
   }
 }
-var rowid;
-var init_open = __esm({
-  "src/db/open.ts"() {
-    "use strict";
-    init_schema();
-    rowid = (n) => BigInt(n);
-  }
-});
 
 // src/skills/registry.ts
-import { createHash } from "node:crypto";
+var SkillBodyChangedError = class extends Error {
+  name = "SkillBodyChangedError";
+  skill;
+  constructor(skill) {
+    super(
+      `Skill "${skill}" already exists with a different body. A skill body is a set of instructions Claude will follow, so it is never replaced silently. Review with "cmv skills diff ${skill}", then re-run with --force.`
+    );
+    this.skill = skill;
+  }
+};
+var embeddingTextFor = (name, description) => `${name}
+${description}`;
+var skillChecksum = (src) => {
+  const h = createHash("sha256").update(src.body);
+  for (const f of src.files) h.update(f.path).update(f.content);
+  return h.digest("hex");
+};
 async function pushSkill(db, embedder2, src, opts = {}) {
   const scope = opts.scope ?? "global";
   const project = scope === "project" ? opts.project ?? null : null;
@@ -413,6 +663,19 @@ async function pushSkill(db, embedder2, src, opts = {}) {
     shadowsGlobal
   };
 }
+var toRow = (r) => ({
+  id: Number(r["id"]),
+  name: String(r["name"]),
+  description: String(r["description"]),
+  body: String(r["body"]),
+  scope: r["scope"],
+  project: r["project"] ?? null,
+  tags: JSON.parse(r["tags"] ?? "[]"),
+  version: Number(r["version"]),
+  checksum: String(r["checksum"]),
+  sourceType: r["source_type"],
+  enabled: Number(r["enabled"]) === 1
+});
 function getSkill(db, name, project) {
   const row = db.prepare(
     `SELECT * FROM skills
@@ -455,622 +718,6 @@ function recordFetch(db, id) {
     "UPDATE skills SET fetched_count = fetched_count + 1, last_fetched_at = ? WHERE id = ?"
   ).run((/* @__PURE__ */ new Date()).toISOString(), id);
 }
-var SkillBodyChangedError, embeddingTextFor, skillChecksum, toRow;
-var init_registry = __esm({
-  "src/skills/registry.ts"() {
-    "use strict";
-    init_open();
-    init_limits();
-    SkillBodyChangedError = class extends Error {
-      name = "SkillBodyChangedError";
-      skill;
-      constructor(skill) {
-        super(
-          `Skill "${skill}" already exists with a different body. A skill body is a set of instructions Claude will follow, so it is never replaced silently. Review with "cmv skills diff ${skill}", then re-run with --force.`
-        );
-        this.skill = skill;
-      }
-    };
-    embeddingTextFor = (name, description) => `${name}
-${description}`;
-    skillChecksum = (src) => {
-      const h = createHash("sha256").update(src.body);
-      for (const f of src.files) h.update(f.path).update(f.content);
-      return h.digest("hex");
-    };
-    toRow = (r) => ({
-      id: Number(r["id"]),
-      name: String(r["name"]),
-      description: String(r["description"]),
-      body: String(r["body"]),
-      scope: r["scope"],
-      project: r["project"] ?? null,
-      tags: JSON.parse(r["tags"] ?? "[]"),
-      version: Number(r["version"]),
-      checksum: String(r["checksum"]),
-      sourceType: r["source_type"],
-      enabled: Number(r["enabled"]) === 1
-    });
-  }
-});
-
-// src/storage/mongo-backend.ts
-var mongo_backend_exports = {};
-__export(mongo_backend_exports, {
-  MongoBackend: () => MongoBackend
-});
-import { Binary, MongoClient, ObjectId } from "mongodb";
-var VECTOR_INDEX, toRow2, MongoBackend;
-var init_mongo_backend = __esm({
-  "src/storage/mongo-backend.ts"() {
-    "use strict";
-    init_limits();
-    init_registry();
-    VECTOR_INDEX = "skills_vec";
-    toRow2 = (d) => ({
-      id: d._id.toHexString(),
-      name: d.name,
-      description: d.description,
-      body: d.body,
-      scope: d.scope,
-      project: d.project,
-      tags: d.tags,
-      version: d.version,
-      checksum: d.checksum,
-      sourceType: d.source_type,
-      enabled: d.enabled
-    });
-    MongoBackend = class {
-      kind = "mongo";
-      #client;
-      #db;
-      #skills;
-      #native = false;
-      constructor(uri, dbName = "claude_mem_vec") {
-        this.#client = new MongoClient(uri);
-        this.#db = this.#client.db(dbName);
-        this.#skills = this.#db.collection("skills");
-      }
-      /** True once a queryable $vectorSearch index exists; otherwise scoring is in-process. */
-      get nativeVectorSearch() {
-        return this.#native;
-      }
-      async init(embeddingModel) {
-        await this.#client.connect();
-        await this.#skills.createIndex(
-          { name: 1, scope: 1, project: 1 },
-          { unique: true, name: "ux_name_scope_project" }
-        );
-        await this.#skills.createIndex(
-          { name: "text", description: "text", tags: "text" },
-          { name: "ix_text", weights: { name: 3, description: 2, tags: 1 } }
-        );
-        const meta = this.#db.collection("meta");
-        const existing = await meta.findOne({ _id: "embedding_model" });
-        if (!existing) {
-          await meta.insertOne({ _id: "embedding_model", value: embeddingModel });
-        } else if (existing.value !== embeddingModel) {
-          throw new Error(
-            `Database was built with embedding model "${existing.value}" but "${embeddingModel}" is configured.`
-          );
-        }
-        this.#native = await this.#ensureVectorIndex();
-      }
-      /**
-       * Atlas ships a search node; a plain mongod does not, and rejects the command.
-       * Failure here is expected deployment variation, not an error — the brute-force
-       * path covers it.
-       */
-      async #ensureVectorIndex() {
-        try {
-          await this.#db.createCollection("skills").catch(() => void 0);
-          const existing = await this.#skills.listSearchIndexes().toArray();
-          if (!existing.some((i) => i.name === VECTOR_INDEX)) {
-            await this.#skills.createSearchIndex({
-              name: VECTOR_INDEX,
-              type: "vectorSearch",
-              definition: {
-                fields: [
-                  { type: "vector", path: "embedding", numDimensions: 384, similarity: "cosine" },
-                  { type: "filter", path: "enabled" }
-                ]
-              }
-            });
-          }
-          for (let i = 0; i < 60; i++) {
-            const indexes = await this.#skills.listSearchIndexes().toArray();
-            if (indexes.find((x) => x.name === VECTOR_INDEX)?.queryable === true) return true;
-            await new Promise((r) => setTimeout(r, 1e3));
-          }
-          return false;
-        } catch (err) {
-          process.stderr.write(
-            `claude-mem-vec: $vectorSearch unavailable, scoring vectors in-process (${err instanceof Error ? err.message.slice(0, 80) : String(err)})
-`
-          );
-          return false;
-        }
-      }
-      async close() {
-        await this.#client.close();
-      }
-      async upsertSkill(input) {
-        const { name, description } = input.source.frontmatter;
-        const project = input.scope === "project" ? input.project : null;
-        const checksum = skillChecksum(input.source);
-        const now = /* @__PURE__ */ new Date();
-        const existing = await this.#skills.findOne({ name, scope: input.scope, project });
-        if (existing && existing.checksum === checksum) {
-          return {
-            id: existing._id.toHexString(),
-            name,
-            version: existing.version,
-            status: "unchanged",
-            shadowsGlobal: false
-          };
-        }
-        if (existing && existing.body !== input.source.body && !input.force) {
-          throw new SkillBodyChangedError(name);
-        }
-        const version = existing ? existing.version + 1 : 1;
-        const files = input.source.files.map((f) => ({
-          path: f.path,
-          content: new Binary(f.content),
-          encoding: f.encoding,
-          bytes: f.content.byteLength
-        }));
-        const history = [
-          ...existing?.versions ?? [],
-          { version, body: input.source.body, checksum, created_at: now }
-        ].slice(-LIMITS.retainedVersions);
-        const doc = {
-          name,
-          description,
-          body: input.source.body,
-          scope: input.scope,
-          project,
-          tags: [...input.tags],
-          version,
-          checksum,
-          source: input.origin,
-          source_type: input.sourceType,
-          enabled: existing?.enabled ?? true,
-          embedding: Binary.fromFloat32Array(input.vector),
-          embedding_model: input.embeddingModel,
-          files,
-          versions: history,
-          fetched_count: existing?.fetched_count ?? 0,
-          last_fetched_at: existing?.last_fetched_at ?? null,
-          created_at: existing?.created_at ?? now,
-          updated_at: now
-        };
-        const res = await this.#skills.findOneAndUpdate(
-          { name, scope: input.scope, project },
-          { $set: doc },
-          { upsert: true, returnDocument: "after" }
-        );
-        const id = res._id;
-        const shadowsGlobal = input.scope === "project" && await this.#skills.countDocuments({ name, scope: "global" }) > 0;
-        return {
-          id: id.toHexString(),
-          name,
-          version,
-          status: existing ? "updated" : "created",
-          shadowsGlobal
-        };
-      }
-      /** Project-scoped skills shadow global ones of the same name. */
-      async getSkill(name, project) {
-        const candidates = await this.#skills.find({ name, $or: [{ scope: "global" }, { scope: "project", project: project ?? null }] }).toArray();
-        if (candidates.length === 0) return null;
-        const preferred = candidates.find((c) => c.scope === "project") ?? candidates.find((c) => c.scope === "global");
-        return preferred ? toRow2(preferred) : null;
-      }
-      async getSkillById(id) {
-        if (!ObjectId.isValid(String(id))) return null;
-        const doc = await this.#skills.findOne({ _id: new ObjectId(String(id)) });
-        return doc ? toRow2(doc) : null;
-      }
-      async listSkills(filter = {}) {
-        const q = {};
-        if (filter.scope) q["scope"] = filter.scope;
-        if (filter.project) q["project"] = filter.project;
-        const docs = await this.#skills.find(q).sort({ name: 1 }).toArray();
-        return docs.map(toRow2);
-      }
-      async removeSkill(id) {
-        await this.#skills.deleteOne({ _id: new ObjectId(String(id)) });
-      }
-      /**
-       * Disabling is treated as a safety operation, so it does not return until the
-       * change is visible to ranking.
-       *
-       * Atlas Search reflects updates asynchronously (~1s). Returning early would leave
-       * a window in which a skill the user just disabled is still hinted — the exact
-       * situation where "I turned that off" needs to be true immediately. SQLite has no
-       * such window, and this keeps the two backends behaving the same way.
-       */
-      async setEnabled(id, enabled) {
-        await this.#skills.updateOne({ _id: new ObjectId(String(id)) }, { $set: { enabled } });
-        await this.#awaitIndexState(id, enabled, 15e3);
-      }
-      async recordFetch(id) {
-        await this.#skills.updateOne(
-          { _id: new ObjectId(String(id)) },
-          { $inc: { fetched_count: 1 }, $set: { last_fetched_at: /* @__PURE__ */ new Date() } }
-        );
-      }
-      async skillFiles(id) {
-        const doc = await this.#skills.findOne({ _id: new ObjectId(String(id)) });
-        return (doc?.files ?? []).map((f) => ({
-          path: f.path,
-          content: Buffer.from(f.content.buffer),
-          encoding: f.encoding,
-          bytes: f.bytes
-        })).sort((a, b) => a.path.localeCompare(b.path));
-      }
-      async nearestSkillDistance(vector) {
-        const [top] = await this.vectorSkillRank(vector, 1);
-        return top?.distance ?? null;
-      }
-      async lexicalSkillRank(query, limit) {
-        if (!query.trim()) return [];
-        const docs = await this.#skills.find(
-          { $text: { $search: query }, enabled: true },
-          { projection: { score: { $meta: "textScore" } } }
-        ).sort({ score: { $meta: "textScore" } }).limit(limit).toArray();
-        return docs.map((d) => ({
-          id: d._id.toHexString(),
-          score: d.score,
-          distance: null
-        }));
-      }
-      async vectorSkillRank(vector, limit) {
-        return this.#native ? this.#nativeRank(vector, limit) : this.#bruteForceRank(vector, limit);
-      }
-      async #nativeRank(vector, limit) {
-        const docs = await this.#skills.aggregate([
-          {
-            $vectorSearch: {
-              index: VECTOR_INDEX,
-              path: "embedding",
-              queryVector: Array.from(vector),
-              numCandidates: Math.max(limit * 10, 100),
-              limit,
-              filter: { enabled: true }
-            }
-          },
-          { $project: { _id: 1, score: { $meta: "vectorSearchScore" } } }
-        ]).toArray();
-        return docs.map((d) => ({
-          id: d._id.toHexString(),
-          score: d.score,
-          distance: 1 - (2 * d.score - 1)
-        }));
-      }
-      async skillStats() {
-        const docs = await this.#skills.find({}, { projection: { name: 1, fetched_count: 1, last_fetched_at: 1 } }).sort({ fetched_count: -1, name: 1 }).toArray();
-        return docs.map((d) => ({
-          name: d.name,
-          fetched: d.fetched_count,
-          lastFetchedAt: d.last_fetched_at ? d.last_fetched_at.toISOString() : null
-        }));
-      }
-      async replaceVector(id, vector, embeddingModel) {
-        await this.#skills.updateOne(
-          { _id: new ObjectId(String(id)) },
-          { $set: { embedding: Binary.fromFloat32Array(vector), embedding_model: embeddingModel } }
-        );
-        await this.#db.collection("meta").updateOne({ _id: "embedding_model" }, { $set: { value: embeddingModel } }, { upsert: true });
-        await this.#awaitIndexState(id, true, 15e3);
-      }
-      /**
-       * Polls until a document's presence in the vector index matches `present`.
-       *
-       * Atlas Search indexes asynchronously — roughly a second on Atlas Local — for
-       * inserts and updates alike. Brute-force scoring reads the collection directly
-       * and is already consistent, so it short-circuits.
-       */
-      async #awaitIndexState(id, present, timeoutMs) {
-        if (!this.#native) return true;
-        const target = String(id);
-        const doc = await this.#skills.findOne({ _id: new ObjectId(target) });
-        if (!doc) return !present;
-        const probe = doc.embedding.toFloat32Array();
-        const deadline = Date.now() + timeoutMs;
-        while (Date.now() < deadline) {
-          const hits = await this.#nativeRank(probe, 50);
-          if (hits.some((h) => String(h.id) === target) === present) return true;
-          await new Promise((r) => setTimeout(r, 250));
-        }
-        return false;
-      }
-      async waitForVectorConsistency(id, timeoutMs = 15e3) {
-        return this.#awaitIndexState(id, true, timeoutMs);
-      }
-      /** Plain mongod has no $vectorSearch, so vectors are scored in-process. */
-      async #bruteForceRank(vector, limit) {
-        const docs = await this.#skills.find({ enabled: true }, { projection: { _id: 1, embedding: 1 } }).toArray();
-        const scored = docs.map((d) => {
-          const stored = d.embedding.toFloat32Array();
-          let sim = 0;
-          for (let i = 0; i < stored.length; i++) sim += stored[i] * vector[i];
-          return { id: d._id.toHexString(), score: sim, distance: 1 - sim };
-        });
-        scored.sort((a, b) => a.distance - b.distance);
-        return scored.slice(0, limit);
-      }
-    };
-  }
-});
-
-// src/cli.ts
-import { readdirSync as readdirSync2, existsSync as existsSync3, statSync } from "node:fs";
-import { basename, join as join4, resolve as resolve2 } from "node:path";
-import { homedir as homedir2 } from "node:os";
-
-// src/config.ts
-import { homedir } from "node:os";
-import { join } from "node:path";
-
-// src/safety/sanitize.ts
-var HINT_BLOCK_TAG = "available-skills";
-var FENCE = new RegExp(`<\\s*/?\\s*${HINT_BLOCK_TAG}\\s*/?\\s*>`, "gi");
-function sanitizeForInjection(raw, maxLength = 200) {
-  const flattened = raw.replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ").replace(/[\u202a-\u202e\u2066-\u2069]/g, "").replace(FENCE, "[tag removed]").replace(/\s+/g, " ").trim();
-  return flattened.length <= maxLength ? flattened : flattened.slice(0, maxLength - 1).trimEnd() + "\u2026";
-}
-
-// src/skills/hints.ts
-var DEFAULT_MAX_DISTANCE = 0.78;
-var DEFAULT_HINT_LIMIT = 3;
-async function findHints(backend, embedder2, prompt, opts = {}) {
-  const limit = Math.min(opts.limit ?? DEFAULT_HINT_LIMIT, 10);
-  const maxDistance = opts.maxDistance ?? DEFAULT_MAX_DISTANCE;
-  let vector = null;
-  try {
-    vector = (await embedder2.embed([prompt]))[0] ?? null;
-  } catch {
-    vector = null;
-  }
-  if (!vector) return [];
-  const nearest = await backend.nearestSkillDistance(vector);
-  if (nearest === null || nearest > maxDistance) return [];
-  const lexical = await backend.lexicalSkillRank(prompt, limit * 4);
-  const candidates = lexical.length > 0 ? lexical : await backend.vectorSkillRank(vector, limit * 4);
-  const globalNames = new Set((await backend.listSkills({ scope: "global" })).map((s) => s.name));
-  const seen = /* @__PURE__ */ new Set();
-  const hints = [];
-  for (const c of candidates) {
-    const skill = await backend.getSkillById(c.id);
-    if (!skill || !skill.enabled) continue;
-    if (seen.has(skill.name)) continue;
-    if (skill.scope === "project" && skill.project !== (opts.project ?? null)) continue;
-    seen.add(skill.name);
-    hints.push({
-      name: sanitizeForInjection(skill.name, 64),
-      description: sanitizeForInjection(skill.description, 200),
-      score: c.score,
-      distance: c.distance ?? nearest,
-      shadowsGlobal: skill.scope === "project" && globalNames.has(skill.name),
-      untrusted: skill.sourceType !== "local"
-    });
-    if (hints.length >= limit) break;
-  }
-  return hints;
-}
-
-// src/config.ts
-var int = (v, fallback) => {
-  const n = Number(v);
-  return Number.isFinite(n) ? n : fallback;
-};
-var list = (v, fallback) => v === void 0 ? fallback : v.split(",").map((s) => s.trim()).filter(Boolean);
-var DEFAULT_SKIP_TOOLS = [
-  "ListMcpResourcesTool",
-  "SlashCommand",
-  "Skill",
-  "TodoWrite",
-  "AskUserQuestion"
-];
-function loadConfig(env = process.env) {
-  const dataDir = env["CMV_DATA_DIR"] ?? join(homedir(), ".claude-mem-vec");
-  return {
-    dataDir,
-    dbPath: env["CMV_DB_PATH"] ?? join(dataDir, "memory.db"),
-    // Haiku: this runs on every tool call, so the cost profile rules. Override with
-    // CMV_MODEL (e.g. claude-opus-5) if you would rather pay for richer summaries.
-    model: env["CMV_MODEL"] ?? "claude-haiku-4-5",
-    // 37711, because claude-mem holds 37700 and both may run side by side.
-    workerPort: int(env["CMV_WORKER_PORT"], 37711),
-    workerHost: "127.0.0.1",
-    skipTools: list(env["CMV_SKIP_TOOLS"], DEFAULT_SKIP_TOOLS),
-    contextObservations: int(env["CMV_CONTEXT_OBSERVATIONS"], 30),
-    hintLimit: int(env["CMV_SKILL_HINT_LIMIT"], DEFAULT_HINT_LIMIT),
-    hintMaxDistance: Number(env["CMV_SKILL_HINT_THRESHOLD"] ?? DEFAULT_MAX_DISTANCE),
-    excludedProjects: list(env["CMV_EXCLUDED_PROJECTS"], []),
-    mongoUri: env["CMV_MONGODB_URI"],
-    mongoDbName: env["CMV_MONGODB_DB"] ?? "claude_mem_vec"
-  };
-}
-var projectFromCwd = (cwd) => cwd.split(/[\\/]/).filter(Boolean).pop() ?? "unknown";
-
-// src/embed/index.ts
-var EMBEDDING_MODEL = "Xenova/all-MiniLM-L6-v2";
-var EMBEDDING_DIM = 384;
-
-// src/embed/local.ts
-var LocalEmbeddingProvider = class {
-  model = EMBEDDING_MODEL;
-  dim = EMBEDDING_DIM;
-  #extractor = null;
-  #load() {
-    this.#extractor ??= import("@huggingface/transformers").then(
-      (m) => m.pipeline("feature-extraction", EMBEDDING_MODEL)
-    );
-    return this.#extractor;
-  }
-  /** Warm the model without embedding anything, so the first real call is fast. */
-  async warmup() {
-    await this.#load();
-  }
-  async embed(texts) {
-    if (texts.length === 0) return [];
-    const extractor = await this.#load();
-    const out = await extractor(texts, { pooling: "mean", normalize: true });
-    return out.tolist().map((v) => {
-      if (v.length !== EMBEDDING_DIM) {
-        throw new Error(`Expected ${EMBEDDING_DIM} dims, got ${v.length}`);
-      }
-      return Float32Array.from(v);
-    });
-  }
-};
-
-// src/skills/read.ts
-import { readFileSync, readdirSync, lstatSync } from "node:fs";
-import { join as join2, relative, sep as sep2 } from "node:path";
-
-// src/safety/paths.ts
-import { isAbsolute, normalize, resolve, sep } from "node:path";
-var UnsafePathError = class extends Error {
-  path;
-  constructor(path, reason) {
-    super(`Unsafe skill file path ${JSON.stringify(path)}: ${reason}`);
-    this.name = "UnsafePathError";
-    this.path = path;
-  }
-};
-function assertSafeRelativePath(p) {
-  if (p.length === 0) throw new UnsafePathError(p, "empty");
-  if (p.length > 255) throw new UnsafePathError(p, "too long");
-  if (/%[0-9a-f]{2}/i.test(p)) throw new UnsafePathError(p, "percent-encoded");
-  if (p.includes("\0")) throw new UnsafePathError(p, "null byte");
-  if (isAbsolute(p) || p.startsWith("/") || p.startsWith("\\")) {
-    throw new UnsafePathError(p, "absolute");
-  }
-  if (/^[a-z]:/i.test(p)) throw new UnsafePathError(p, "windows drive letter");
-  const segments = p.split(/[\\/]/);
-  if (segments.includes("..")) throw new UnsafePathError(p, "parent traversal");
-  if (segments.some((s) => s === "" || s === ".")) {
-    throw new UnsafePathError(p, "empty or dot segment");
-  }
-  if (normalize(p) !== p.split("\\").join("/")) {
-    throw new UnsafePathError(p, "not normalized");
-  }
-  return p;
-}
-function resolveWithin(destDir, relPath) {
-  assertSafeRelativePath(relPath);
-  const base = resolve(destDir);
-  const full = resolve(base, relPath);
-  if (full !== base && !full.startsWith(base + sep)) {
-    throw new UnsafePathError(relPath, `escapes ${base}`);
-  }
-  return full;
-}
-
-// src/skills/frontmatter.ts
-var FrontmatterError = class extends Error {
-  constructor(message) {
-    super(message);
-    this.name = "FrontmatterError";
-  }
-};
-function parseFrontmatter(source) {
-  const text = source.replace(/^﻿/, "");
-  const match = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(text);
-  if (!match) throw new FrontmatterError("SKILL.md must begin with a --- frontmatter block");
-  const fields = parseBlock(match[1]);
-  const name = fields.get("name")?.trim();
-  const description = fields.get("description")?.trim();
-  if (!name) throw new FrontmatterError('frontmatter is missing "name"');
-  if (!description) throw new FrontmatterError('frontmatter is missing "description"');
-  if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(name)) {
-    throw new FrontmatterError(
-      `invalid skill name ${JSON.stringify(name)}: use lowercase letters, digits and hyphens (max 64)`
-    );
-  }
-  const rawTags = fields.get("tags")?.trim() ?? "";
-  const tags = rawTags.replace(/^\[|\]$/g, "").split(",").map((t) => t.trim().replace(/^["']|["']$/g, "")).filter(Boolean);
-  return { name, description, tags };
-}
-function parseBlock(block) {
-  const fields = /* @__PURE__ */ new Map();
-  const lines = block.split(/\r?\n/);
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    if (line.trim() === "" || line.trimStart().startsWith("#")) continue;
-    const kv = /^([A-Za-z0-9_-]+):[ \t]*(.*)$/.exec(line);
-    if (!kv) continue;
-    const key = kv[1];
-    let value = kv[2];
-    if (value === "|" || value === ">" || value === "|-" || value === ">-") {
-      const folded = value.startsWith(">");
-      const parts = [];
-      while (i + 1 < lines.length && /^\s+\S/.test(lines[i + 1])) {
-        parts.push(lines[++i].trim());
-      }
-      value = parts.join(folded ? " " : "\n");
-    } else if (value.startsWith('"') && value.endsWith('"') && value.length > 1 || value.startsWith("'") && value.endsWith("'") && value.length > 1) {
-      value = value.slice(1, -1).replace(/\\"/g, '"').replace(/\\n/g, "\n");
-    }
-    fields.set(key, value);
-  }
-  return fields;
-}
-
-// src/skills/read.ts
-init_limits();
-var SKIP_DIRS = /* @__PURE__ */ new Set([".git", "node_modules", "__pycache__", ".DS_Store"]);
-function isProbablyText(buf) {
-  const sample = buf.subarray(0, 8e3);
-  if (sample.includes(0)) return false;
-  return Buffer.from(sample.toString("utf8"), "utf8").equals(sample);
-}
-function readSkillDir(dir) {
-  const body = readFileSync(join2(dir, "SKILL.md"), "utf8");
-  const frontmatter = parseFrontmatter(body);
-  if (Buffer.byteLength(body) > LIMITS.bodyBytes) {
-    throw new Error(`SKILL.md exceeds ${LIMITS.bodyBytes} bytes`);
-  }
-  if (frontmatter.description.length > LIMITS.descriptionChars) {
-    throw new Error(`description exceeds ${LIMITS.descriptionChars} characters`);
-  }
-  const files = [];
-  let total = Buffer.byteLength(body);
-  const walk = (current) => {
-    for (const entry of readdirSync(current, { withFileTypes: true })) {
-      if (SKIP_DIRS.has(entry.name)) continue;
-      const abs = join2(current, entry.name);
-      if (lstatSync(abs).isSymbolicLink()) {
-        throw new Error(`Refusing to follow symlink in skill directory: ${relative(dir, abs)}`);
-      }
-      if (entry.isDirectory()) {
-        walk(abs);
-        continue;
-      }
-      if (!entry.isFile()) continue;
-      const rel = relative(dir, abs).split(sep2).join("/");
-      if (rel === "SKILL.md") continue;
-      assertSafeRelativePath(rel);
-      const content = readFileSync(abs);
-      if (content.byteLength > LIMITS.fileBytes) {
-        throw new Error(`${rel} exceeds ${LIMITS.fileBytes} bytes`);
-      }
-      total += content.byteLength;
-      if (total > LIMITS.totalBytes) throw new Error(`skill exceeds ${LIMITS.totalBytes} bytes in total`);
-      if (files.length >= LIMITS.fileCount) throw new Error(`skill exceeds ${LIMITS.fileCount} files`);
-      files.push({ path: rel, content, encoding: isProbablyText(content) ? "utf8" : "base64" });
-    }
-  };
-  walk(dir);
-  files.sort((a, b) => a.path.localeCompare(b.path));
-  return { frontmatter, body, files };
-}
-
-// src/cli.ts
-init_registry();
 
 // src/skills/materialize.ts
 import { mkdirSync as mkdirSync2, writeFileSync } from "node:fs";
@@ -1091,9 +738,6 @@ async function materializeSkill(backend, id, destDir) {
   }
   return written;
 }
-
-// src/storage/sqlite-backend.ts
-init_open();
 
 // src/safety/fts.ts
 function toFtsQuery(raw) {
@@ -1165,7 +809,6 @@ function fuse(db, spec) {
 }
 
 // src/storage/sqlite-backend.ts
-init_registry();
 var asNumber = (id) => {
   const n = typeof id === "number" ? id : Number(id);
   if (!Number.isInteger(n)) throw new Error(`Not a SQLite skill id: ${String(id)}`);
@@ -1266,27 +909,11 @@ var SqliteBackend = class {
       this.db.prepare(`INSERT OR REPLACE INTO meta(k, v) VALUES ('embedding_model', ?)`).run(embeddingModel);
     });
   }
-  /** vec0 writes inside the same transaction as the row, so there is nothing to wait for. */
-  async waitForVectorConsistency() {
-    return true;
-  }
 };
 
 // src/storage/index.ts
-async function loadMongoBackend() {
-  try {
-    return (await Promise.resolve().then(() => (init_mongo_backend(), mongo_backend_exports))).MongoBackend;
-  } catch (err) {
-    throw new Error(
-      `CMV_MONGODB_URI is set, but the MongoDB driver is not installed.
-It is an optional dependency so the default SQLite install stays small.
-Install it with:  npm install mongodb
-(underlying error: ${err instanceof Error ? err.message.split("\n")[0] : String(err)})`
-    );
-  }
-}
 async function openBackend(embeddingModel, config2 = loadConfig()) {
-  const backend = config2.mongoUri ? new (await loadMongoBackend())(config2.mongoUri, config2.mongoDbName) : new SqliteBackend(config2.dbPath);
+  const backend = new SqliteBackend(config2.dbPath);
   await backend.init(embeddingModel);
   return backend;
 }
@@ -1404,7 +1031,6 @@ function render(lines, context = 3) {
 }
 
 // src/db/import-claude-mem.ts
-init_open();
 import { existsSync as existsSync2 } from "node:fs";
 
 // src/safety/redact.ts
@@ -1538,7 +1164,6 @@ async function importFromClaudeMem(db, embedder2, sourcePath, opts = {}) {
 }
 
 // src/cli.ts
-init_open();
 var config = loadConfig();
 var embedder = new LocalEmbeddingProvider();
 function parseArgs(argv) {
@@ -1652,7 +1277,7 @@ async function cmdDoctor() {
   console.log(`cmv v${VERSION}   node ${process.version}
 `);
   line(null, "data dir", config.dataDir);
-  line(null, "backend", config.mongoUri ? `mongodb (${config.mongoDbName})` : `sqlite (${config.dbPath})`);
+  line(null, "database", config.dbPath);
   let backend = null;
   try {
     backend = await open();
@@ -1693,9 +1318,6 @@ async function cmdDoctor() {
 }
 async function cmdImport(flags) {
   const src = typeof flags["from-claude-mem"] === "string" ? flags["from-claude-mem"] : join4(homedir2(), ".claude-mem", "claude-mem.db");
-  if (config.mongoUri) {
-    throw new Error("cmv import reads and writes the local SQLite database; unset CMV_MONGODB_URI to run it");
-  }
   console.log(`importing from ${src}`);
   const localDb = openDb(config.dbPath);
   const stats = await importFromClaudeMem(localDb, embedder, src, {

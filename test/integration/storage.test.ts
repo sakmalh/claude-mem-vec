@@ -8,15 +8,14 @@ import { readSkillDir } from '../../src/skills/read.ts';
 import { SkillBodyChangedError } from '../../src/skills/registry.ts';
 import type { StorageBackend, UpsertSkillInput } from '../../src/storage/backend.ts';
 import { SqliteBackend } from '../../src/storage/sqlite-backend.ts';
-import { MongoBackend } from '../../src/storage/mongo-backend.ts';
 import { findHints, renderHintBlock } from '../../src/skills/hints.ts';
 
 const MODEL = 'fake-deterministic';
-const ATLAS_URI = process.env['CMV_TEST_MONGODB_URI'];
 
 /**
- * One suite, both backends. Parity is the claim Part C makes, so it is enforced
- * here rather than asserted in a README.
+ * Behavioural contract for the storage layer, exercised through the
+ * StorageBackend interface rather than raw SQL — so the tests describe what
+ * callers may rely on, not how the table happens to be shaped.
  */
 function makeSkillDir(root: string, name: string, description: string, body = 'Body text.'): string {
   const dir = join(root, name);
@@ -41,62 +40,22 @@ function upsert(dir: string, over: Partial<UpsertSkillInput> = {}): UpsertSkillI
   };
 }
 
-interface Harness {
-  readonly label: string;
-  make(): Promise<{ backend: StorageBackend; cleanup: () => Promise<void> }>;
-}
+describe('storage backend', () => {
+  let backend: StorageBackend;
+  let dataDir: string;
+  let scratch: string;
 
-const HARNESSES: Harness[] = [
-  {
-    label: 'sqlite',
-    async make() {
-      const dir = mkdtempSync(join(tmpdir(), 'cmv-par-sq-'));
-      const backend = new SqliteBackend(join(dir, 'memory.db'));
-      await backend.init(MODEL);
-      return {
-        backend,
-        cleanup: async () => {
-          await backend.close();
-          rmSync(dir, { recursive: true, force: true });
-        },
-      };
-    },
-  },
-];
-
-if (ATLAS_URI) {
-  HARNESSES.push({
-    label: 'mongo',
-    async make() {
-      // A fresh database per run keeps the two harnesses independent.
-      const dbName = `cmv_parity_${Date.now()}_${Math.floor(Math.random() * 1e6)}`;
-      const backend = new MongoBackend(ATLAS_URI, dbName);
-      await backend.init(MODEL);
-      return {
-        backend,
-        cleanup: async () => {
-          await (backend as unknown as { _drop?: () => Promise<void> })._drop?.();
-          await backend.close();
-        },
-      };
-    },
+  before(async () => {
+    dataDir = mkdtempSync(join(tmpdir(), 'cmv-store-'));
+    backend = new SqliteBackend(join(dataDir, 'memory.db'));
+    await backend.init(MODEL);
+    scratch = mkdtempSync(join(tmpdir(), 'cmv-store-src-'));
   });
-}
-
-for (const harness of HARNESSES) {
-  describe(`backend parity: ${harness.label}`, () => {
-    let backend: StorageBackend;
-    let cleanup: () => Promise<void>;
-    let scratch: string;
-
-    before(async () => {
-      ({ backend, cleanup } = await harness.make());
-      scratch = mkdtempSync(join(tmpdir(), 'cmv-par-src-'));
-    });
-    after(async () => {
-      await cleanup();
-      rmSync(scratch, { recursive: true, force: true });
-    });
+  after(async () => {
+    await backend.close();
+    rmSync(dataDir, { recursive: true, force: true });
+    rmSync(scratch, { recursive: true, force: true });
+  });
 
     test('create, then re-push identical content is unchanged', async () => {
       const dir = makeSkillDir(scratch, 'alpha', 'Does alpha things.');
@@ -155,7 +114,6 @@ for (const harness of HARNESSES) {
     test('vector ranking puts the exact match first and reports a distance', async () => {
       const dir = makeSkillDir(scratch, 'epsilon', 'Vector target.');
       const { id } = await backend.upsertSkill(upsert(dir));
-      assert.ok(await backend.waitForVectorConsistency(id), 'vector never became searchable');
 
       const ranked = await backend.vectorSkillRank(fakeVector('epsilon'), 5);
       assert.ok(ranked.length > 0);
@@ -165,8 +123,7 @@ for (const harness of HARNESSES) {
     });
 
     test('nearest distance is ~0 for a stored vector and large for an unrelated one', async () => {
-      const { id } = await backend.upsertSkill(upsert(makeSkillDir(scratch, 'zeta', 'Nearest probe.')));
-      assert.ok(await backend.waitForVectorConsistency(id), 'vector never became searchable');
+      await backend.upsertSkill(upsert(makeSkillDir(scratch, 'zeta', 'Nearest probe.')));
       const near = await backend.nearestSkillDistance(fakeVector('zeta'));
       const far = await backend.nearestSkillDistance(fakeVector('nothing-like-any-stored-skill'));
       assert.ok(near !== null && near < 0.01, `near=${near}`);
@@ -191,7 +148,6 @@ for (const harness of HARNESSES) {
     test('disabled skills leave ranking but stay fetchable', async () => {
       const dir = makeSkillDir(scratch, 'theta', 'Toggleable thing.');
       const { id } = await backend.upsertSkill(upsert(dir));
-      await backend.waitForVectorConsistency(id);
       await backend.setEnabled(id, false);
 
       const lex = await backend.lexicalSkillRank('toggleable', 10);
@@ -230,10 +186,9 @@ for (const harness of HARNESSES) {
 
     // findHints takes a StorageBackend, so the gate-then-rank policy is exercised
     // against both stores rather than only the one it was developed on.
-    test('hint policy behaves identically on this backend', async () => {
+    test('the gate-then-rank hint policy runs against the store', async () => {
       const dir = makeSkillDir(scratch, 'lambda', 'Quokka wrangling for beginners.');
-      const { id } = await backend.upsertSkill(upsert(dir));
-      assert.ok(await backend.waitForVectorConsistency(id));
+      await backend.upsertSkill(upsert(dir));
 
       // fakeVector('lambda') is exactly the stored vector, so the gate must open.
       const embedder = {
@@ -255,11 +210,6 @@ for (const harness of HARNESSES) {
 
     test('a missing skill reads as null, not an error', async () => {
       assert.equal(await backend.getSkill('no-such-skill'), null);
-      assert.equal(await backend.getSkillById('000000000000000000000000'), null);
+      assert.equal(await backend.getSkillById(999_999), null);
     });
-  });
-}
-
-test('mongo parity is exercised, or explicitly skipped', { skip: ATLAS_URI ? false : 'CMV_TEST_MONGODB_URI unset' }, () => {
-  assert.ok(HARNESSES.some((h) => h.label === 'mongo'));
 });
