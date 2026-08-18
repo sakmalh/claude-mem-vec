@@ -8,6 +8,7 @@ import { readSkillDir } from './skills/read.ts';
 import { SkillBodyChangedError, type Scope } from './skills/registry.ts';
 import { materializeSkill } from './skills/materialize.ts';
 import { findHints } from './skills/hints.ts';
+import { readHintLog, logPath } from './skills/hint-log.ts';
 import { openBackend } from './storage/index.ts';
 import type { StorageBackend } from './storage/backend.ts';
 import { readToken } from './worker/token.ts';
@@ -55,6 +56,7 @@ const USAGE = `cmv — claude-mem-vec v${VERSION}
   skills diff <name> <dir> Show what pushing <dir> would change (review before --force)
   reindex                  Re-embed every skill with the current model
 
+  log [n]                  Recent hint decisions — what fired, what nearly did
   doctor                   Check the install: database, model, worker, registry
   --version                Print the version
 
@@ -146,6 +148,39 @@ async function cmdReindex(): Promise<void> {
   }
   console.log(`reindexed ${skills.length} skills`);
   await backend.close();
+}
+
+/**
+ * Shows what the gate actually decided, prompt by prompt.
+ *
+ * The injected block is suppressed from the transcript, so without this there is
+ * no way to tell "no skill was relevant" from "a skill was offered and ignored" —
+ * and no way to see the near-misses that argue for moving the threshold.
+ */
+function cmdLog(args: string[]): void {
+  const limit = Math.min(Math.max(Number(args[0]) || 20, 1), 500);
+  const entries = readHintLog(config.dataDir, limit);
+
+  if (entries.length === 0) {
+    console.log(`no hint decisions recorded yet (${logPath(config.dataDir)})`);
+    console.log('the log fills as you use Claude Code; set CMV_HINT_LOG=off to disable it');
+    return;
+  }
+
+  for (const e of entries) {
+    const when = e.at.slice(5, 16).replace('T', ' ');
+    const mark = e.fired ? '✓' : '·';
+    const dist = e.nearest === null ? ' n/a ' : e.nearest.toFixed(3);
+    console.log(`${mark} ${when}  ${dist}  ${JSON.stringify(e.prompt)}`);
+    if (e.fired) {
+      console.log(`    injected: ${e.hinted.join(', ')}`);
+    } else if (e.nearMisses.length > 0) {
+      const near = e.nearMisses.map((m) => `${m.name} ${m.distance.toFixed(3)}`).join(', ');
+      console.log(`    nearest (gate ${e.threshold}): ${near}`);
+    }
+  }
+  const fired = entries.filter((e) => e.fired).length;
+  console.log(`\n${fired} of ${entries.length} prompts got a hint  ·  ${logPath(config.dataDir)}`);
 }
 
 async function cmdDoctor(): Promise<void> {
@@ -260,6 +295,7 @@ async function main(): Promise<void> {
     console.log(USAGE);
     return;
   }
+  if (group === 'log') { cmdLog(rest.length ? rest : positional.slice(1)); return; }
   if (group === 'doctor') return cmdDoctor();
   if (group === 'reindex') return cmdReindex();
   if (group === 'import') return cmdImport(flags);

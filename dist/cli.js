@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 
 // src/cli.ts
-import { readdirSync as readdirSync2, existsSync as existsSync3, statSync } from "node:fs";
-import { basename, join as join4, resolve as resolve2 } from "node:path";
+import { readdirSync as readdirSync2, existsSync as existsSync4, statSync as statSync2 } from "node:fs";
+import { basename, join as join5, resolve as resolve2 } from "node:path";
 import { homedir as homedir2 } from "node:os";
 
 // src/config.ts
@@ -21,6 +21,9 @@ function sanitizeForInjection(raw, maxLength = 200) {
 var DEFAULT_MAX_DISTANCE = 0.78;
 var DEFAULT_HINT_LIMIT = 3;
 async function findHints(backend, embedder2, prompt, opts = {}) {
+  return (await decideHints(backend, embedder2, prompt, opts)).hints;
+}
+async function decideHints(backend, embedder2, prompt, opts = {}) {
   const limit = Math.min(opts.limit ?? DEFAULT_HINT_LIMIT, 10);
   const maxDistance = opts.maxDistance ?? DEFAULT_MAX_DISTANCE;
   let vector = null;
@@ -29,9 +32,17 @@ async function findHints(backend, embedder2, prompt, opts = {}) {
   } catch {
     vector = null;
   }
-  if (!vector) return [];
+  if (!vector) return { hints: [], nearest: null, threshold: maxDistance, nearMisses: [] };
   const nearest = await backend.nearestSkillDistance(vector);
-  if (nearest === null || nearest > maxDistance) return [];
+  if (nearest === null || nearest > maxDistance) {
+    const near = await backend.vectorSkillRank(vector, 3);
+    const nearMisses = [];
+    for (const hit of near) {
+      const skill = await backend.getSkillById(hit.id);
+      if (skill && hit.distance !== null) nearMisses.push({ name: skill.name, distance: hit.distance });
+    }
+    return { hints: [], nearest, threshold: maxDistance, nearMisses };
+  }
   const lexical = await backend.lexicalSkillRank(prompt, limit * 4);
   const candidates = lexical.length > 0 ? lexical : await backend.vectorSkillRank(vector, limit * 4);
   const globalNames = new Set((await backend.listSkills({ scope: "global" })).map((s) => s.name));
@@ -53,7 +64,7 @@ async function findHints(backend, embedder2, prompt, opts = {}) {
     });
     if (hints.length >= limit) break;
   }
-  return hints;
+  return { hints, nearest, threshold: maxDistance, nearMisses: [] };
 }
 
 // src/config.ts
@@ -84,7 +95,8 @@ function loadConfig(env = process.env) {
     contextObservations: int(env["CMV_CONTEXT_OBSERVATIONS"], 30),
     hintLimit: int(env["CMV_SKILL_HINT_LIMIT"], DEFAULT_HINT_LIMIT),
     hintMaxDistance: Number(env["CMV_SKILL_HINT_THRESHOLD"] ?? DEFAULT_MAX_DISTANCE),
-    excludedProjects: list(env["CMV_EXCLUDED_PROJECTS"], [])
+    excludedProjects: list(env["CMV_EXCLUDED_PROJECTS"], []),
+    hintLog: (env["CMV_HINT_LOG"] ?? "on").toLowerCase() !== "off"
   };
 }
 var projectFromCwd = (cwd) => cwd.split(/[\\/]/).filter(Boolean).pop() ?? "unknown";
@@ -739,6 +751,26 @@ async function materializeSkill(backend, id, destDir) {
   return written;
 }
 
+// src/skills/hint-log.ts
+import { appendFileSync, existsSync, readFileSync as readFileSync2, renameSync, statSync } from "node:fs";
+import { join as join3 } from "node:path";
+var MAX_BYTES = 2 * 1024 * 1024;
+var logPath = (dataDir) => join3(dataDir, "hints.jsonl");
+function readHintLog(dataDir, limit = 20) {
+  const path = logPath(dataDir);
+  if (!existsSync(path)) return [];
+  const out = [];
+  for (const line of readFileSync2(path, "utf8").split("\n")) {
+    if (!line.trim()) continue;
+    try {
+      out.push(JSON.parse(line));
+    } catch {
+      continue;
+    }
+  }
+  return out.slice(-limit).reverse();
+}
+
 // src/safety/fts.ts
 function toFtsQuery(raw) {
   const terms = raw.toLowerCase().split(/[^\p{L}\p{N}_]+/u).filter((t) => t.length > 0 && t.length <= 64).slice(0, 32);
@@ -919,14 +951,14 @@ async function openBackend(embeddingModel, config2 = loadConfig()) {
 }
 
 // src/worker/token.ts
-import { chmodSync as chmodSync2, mkdirSync as mkdirSync3, readFileSync as readFileSync2, writeFileSync as writeFileSync2, existsSync } from "node:fs";
-import { join as join3 } from "node:path";
+import { chmodSync as chmodSync2, mkdirSync as mkdirSync3, readFileSync as readFileSync3, writeFileSync as writeFileSync2, existsSync as existsSync2 } from "node:fs";
+import { join as join4 } from "node:path";
 function tokenPath(dataDir) {
-  return join3(dataDir, "worker.token");
+  return join4(dataDir, "worker.token");
 }
 function readToken(dataDir) {
   const path = tokenPath(dataDir);
-  return existsSync(path) ? readFileSync2(path, "utf8").trim() : null;
+  return existsSync2(path) ? readFileSync3(path, "utf8").trim() : null;
 }
 
 // src/skills/duplicates.ts
@@ -1031,7 +1063,7 @@ function render(lines, context = 3) {
 }
 
 // src/db/import-claude-mem.ts
-import { existsSync as existsSync2 } from "node:fs";
+import { existsSync as existsSync3 } from "node:fs";
 
 // src/safety/redact.ts
 var RULES = [
@@ -1074,7 +1106,7 @@ function observationEmbeddingText(r) {
   return [r.title, r.subtitle, facts, r.narrative].filter(Boolean).join("\n");
 }
 async function importFromClaudeMem(db, embedder2, sourcePath, opts = {}) {
-  if (!existsSync2(sourcePath)) throw new Error(`No claude-mem database at ${sourcePath}`);
+  if (!existsSync3(sourcePath)) throw new Error(`No claude-mem database at ${sourcePath}`);
   db.exec(`ATTACH DATABASE '${sourcePath.replace(/'/g, "''")}' AS cm`);
   try {
     const sessions = db.prepare(
@@ -1199,6 +1231,7 @@ var USAGE = `cmv \u2014 claude-mem-vec v${VERSION}
   skills diff <name> <dir> Show what pushing <dir> would change (review before --force)
   reindex                  Re-embed every skill with the current model
 
+  log [n]                  Recent hint decisions \u2014 what fired, what nearly did
   doctor                   Check the install: database, model, worker, registry
   --version                Print the version
 
@@ -1215,10 +1248,10 @@ async function cmdPush(dirs, flags) {
   const backend = await open();
   const targets = dirs.flatMap((dir) => {
     const abs = resolve2(dir);
-    if (!existsSync3(abs)) throw new Error(`no such directory: ${dir}`);
-    if (!statSync(abs).isDirectory()) throw new Error(`not a directory: ${dir}`);
-    if (existsSync3(join4(abs, "SKILL.md"))) return [abs];
-    return readdirSync2(abs).map((n) => join4(abs, n)).filter((p) => statSync(p).isDirectory() && existsSync3(join4(p, "SKILL.md")));
+    if (!existsSync4(abs)) throw new Error(`no such directory: ${dir}`);
+    if (!statSync2(abs).isDirectory()) throw new Error(`not a directory: ${dir}`);
+    if (existsSync4(join5(abs, "SKILL.md"))) return [abs];
+    return readdirSync2(abs).map((n) => join5(abs, n)).filter((p) => statSync2(p).isDirectory() && existsSync4(join5(p, "SKILL.md")));
   });
   if (targets.length === 0) throw new Error("no SKILL.md found in the given paths");
   for (const dir of targets) {
@@ -1269,6 +1302,30 @@ ${k.description}`));
   console.log(`reindexed ${skills.length} skills`);
   await backend.close();
 }
+function cmdLog(args) {
+  const limit = Math.min(Math.max(Number(args[0]) || 20, 1), 500);
+  const entries = readHintLog(config.dataDir, limit);
+  if (entries.length === 0) {
+    console.log(`no hint decisions recorded yet (${logPath(config.dataDir)})`);
+    console.log("the log fills as you use Claude Code; set CMV_HINT_LOG=off to disable it");
+    return;
+  }
+  for (const e of entries) {
+    const when = e.at.slice(5, 16).replace("T", " ");
+    const mark = e.fired ? "\u2713" : "\xB7";
+    const dist = e.nearest === null ? " n/a " : e.nearest.toFixed(3);
+    console.log(`${mark} ${when}  ${dist}  ${JSON.stringify(e.prompt)}`);
+    if (e.fired) {
+      console.log(`    injected: ${e.hinted.join(", ")}`);
+    } else if (e.nearMisses.length > 0) {
+      const near = e.nearMisses.map((m) => `${m.name} ${m.distance.toFixed(3)}`).join(", ");
+      console.log(`    nearest (gate ${e.threshold}): ${near}`);
+    }
+  }
+  const fired = entries.filter((e) => e.fired).length;
+  console.log(`
+${fired} of ${entries.length} prompts got a hint  \xB7  ${logPath(config.dataDir)}`);
+}
 async function cmdDoctor() {
   const line = (ok, label, detail) => {
     const mark = ok === null ? "\xB7" : ok ? "\u2713" : "\u2717";
@@ -1317,7 +1374,7 @@ async function cmdDoctor() {
   await backend?.close();
 }
 async function cmdImport(flags) {
-  const src = typeof flags["from-claude-mem"] === "string" ? flags["from-claude-mem"] : join4(homedir2(), ".claude-mem", "claude-mem.db");
+  const src = typeof flags["from-claude-mem"] === "string" ? flags["from-claude-mem"] : join5(homedir2(), ".claude-mem", "claude-mem.db");
   console.log(`importing from ${src}`);
   const localDb = openDb(config.dbPath);
   const stats = await importFromClaudeMem(localDb, embedder, src, {
@@ -1366,6 +1423,10 @@ async function main() {
   }
   if (flags["help"] === true || group === "-h" || group === void 0) {
     console.log(USAGE);
+    return;
+  }
+  if (group === "log") {
+    cmdLog(rest.length ? rest : positional.slice(1));
     return;
   }
   if (group === "doctor") return cmdDoctor();
@@ -1449,7 +1510,7 @@ checksum: ${skill.checksum.slice(0, 16)}
         await backend.close();
         return;
       }
-      const dest = rest[1] ?? join4(process.cwd(), ".claude", "skills", skill.name);
+      const dest = rest[1] ?? join5(process.cwd(), ".claude", "skills", skill.name);
       for (const f of await materializeSkill(backend, skill.id, dest)) console.log(`wrote ${f}`);
       await backend.close();
       return;

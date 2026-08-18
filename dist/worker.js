@@ -1,7 +1,7 @@
 // src/worker/server.ts
 import { createServer } from "node:http";
 import { writeFileSync as writeFileSync2, mkdirSync as mkdirSync3 } from "node:fs";
-import { join as join3 } from "node:path";
+import { join as join4 } from "node:path";
 
 // src/config.ts
 import { homedir } from "node:os";
@@ -18,7 +18,7 @@ function sanitizeForInjection(raw, maxLength = 200) {
 // src/skills/hints.ts
 var DEFAULT_MAX_DISTANCE = 0.78;
 var DEFAULT_HINT_LIMIT = 3;
-async function findHints(backend2, embedder2, prompt, opts = {}) {
+async function decideHints(backend2, embedder2, prompt, opts = {}) {
   const limit = Math.min(opts.limit ?? DEFAULT_HINT_LIMIT, 10);
   const maxDistance = opts.maxDistance ?? DEFAULT_MAX_DISTANCE;
   let vector = null;
@@ -27,9 +27,17 @@ async function findHints(backend2, embedder2, prompt, opts = {}) {
   } catch {
     vector = null;
   }
-  if (!vector) return [];
+  if (!vector) return { hints: [], nearest: null, threshold: maxDistance, nearMisses: [] };
   const nearest = await backend2.nearestSkillDistance(vector);
-  if (nearest === null || nearest > maxDistance) return [];
+  if (nearest === null || nearest > maxDistance) {
+    const near = await backend2.vectorSkillRank(vector, 3);
+    const nearMisses = [];
+    for (const hit of near) {
+      const skill = await backend2.getSkillById(hit.id);
+      if (skill && hit.distance !== null) nearMisses.push({ name: skill.name, distance: hit.distance });
+    }
+    return { hints: [], nearest, threshold: maxDistance, nearMisses };
+  }
   const lexical = await backend2.lexicalSkillRank(prompt, limit * 4);
   const candidates = lexical.length > 0 ? lexical : await backend2.vectorSkillRank(vector, limit * 4);
   const globalNames = new Set((await backend2.listSkills({ scope: "global" })).map((s) => s.name));
@@ -51,7 +59,7 @@ async function findHints(backend2, embedder2, prompt, opts = {}) {
     });
     if (hints.length >= limit) break;
   }
-  return hints;
+  return { hints, nearest, threshold: maxDistance, nearMisses: [] };
 }
 function renderHintBlock(hints) {
   if (hints.length === 0) return "";
@@ -102,7 +110,8 @@ function loadConfig(env = process.env) {
     contextObservations: int(env["CMV_CONTEXT_OBSERVATIONS"], 30),
     hintLimit: int(env["CMV_SKILL_HINT_LIMIT"], DEFAULT_HINT_LIMIT),
     hintMaxDistance: Number(env["CMV_SKILL_HINT_THRESHOLD"] ?? DEFAULT_MAX_DISTANCE),
-    excludedProjects: list(env["CMV_EXCLUDED_PROJECTS"], [])
+    excludedProjects: list(env["CMV_EXCLUDED_PROJECTS"], []),
+    hintLog: (env["CMV_HINT_LOG"] ?? "on").toLowerCase() !== "off"
   };
 }
 
@@ -774,17 +783,50 @@ async function openBackend(embeddingModel, config2 = loadConfig()) {
   return backend2;
 }
 
+// src/skills/hint-log.ts
+import { appendFileSync, existsSync, readFileSync, renameSync, statSync } from "node:fs";
+import { join as join2 } from "node:path";
+var PROMPT_CHARS = 140;
+var MAX_BYTES = 2 * 1024 * 1024;
+var logPath = (dataDir) => join2(dataDir, "hints.jsonl");
+function appendHintLog(dataDir, entry) {
+  try {
+    if (!existsSync(dataDir)) return;
+    const path = logPath(dataDir);
+    if (existsSync(path) && statSync(path).size > MAX_BYTES) {
+      renameSync(path, `${path}.1`);
+    }
+    appendFileSync(path, JSON.stringify(entry) + "\n", { encoding: "utf8", mode: 384 });
+  } catch {
+  }
+}
+function buildEntry(args) {
+  return {
+    at: (/* @__PURE__ */ new Date()).toISOString(),
+    project: args.project,
+    prompt: args.prompt.replace(/\s+/g, " ").trim().slice(0, PROMPT_CHARS),
+    nearest: args.nearest === null ? null : Number(args.nearest.toFixed(4)),
+    threshold: args.threshold,
+    fired: args.hints.length > 0,
+    hinted: args.hints.map((h) => h.name),
+    nearMisses: args.nearMisses.map((m) => ({
+      name: m.name,
+      distance: Number(m.distance.toFixed(4))
+    }))
+  };
+}
+
 // src/worker/token.ts
 import { randomBytes } from "node:crypto";
-import { chmodSync as chmodSync2, mkdirSync as mkdirSync2, readFileSync, writeFileSync, existsSync } from "node:fs";
-import { join as join2 } from "node:path";
+import { chmodSync as chmodSync2, mkdirSync as mkdirSync2, readFileSync as readFileSync2, writeFileSync, existsSync as existsSync2 } from "node:fs";
+import { join as join3 } from "node:path";
 import { timingSafeEqual } from "node:crypto";
 function tokenPath(dataDir) {
-  return join2(dataDir, "worker.token");
+  return join3(dataDir, "worker.token");
 }
 function ensureToken(dataDir) {
   const path = tokenPath(dataDir);
-  if (existsSync(path)) return readFileSync(path, "utf8").trim();
+  if (existsSync2(path)) return readFileSync2(path, "utf8").trim();
   mkdirSync2(dataDir, { recursive: true, mode: 448 });
   const token2 = randomBytes(32).toString("hex");
   writeFileSync(path, token2, { encoding: "utf8", mode: 384 });
@@ -851,12 +893,19 @@ var server = createServer((req, res) => {
           const body = await readBody(req);
           const prompt = typeof body.prompt === "string" ? body.prompt : "";
           if (prompt.trim().length < 8) return send(res, 200, { block: "", hints: [] });
-          const hints = await findHints(backend, embedder, prompt, {
-            project: typeof body.project === "string" ? body.project : void 0,
+          const project = typeof body.project === "string" ? body.project : "unknown";
+          const decision = await decideHints(backend, embedder, prompt, {
+            project,
             maxDistance: config.hintMaxDistance,
             limit: config.hintLimit
           });
-          return send(res, 200, { block: renderHintBlock(hints), hints });
+          if (config.hintLog) {
+            appendHintLog(config.dataDir, buildEntry({ project, prompt, ...decision }));
+          }
+          return send(res, 200, {
+            block: renderHintBlock(decision.hints),
+            hints: decision.hints
+          });
         }
         default:
           return send(res, 404, { error: "not found" });
@@ -881,7 +930,7 @@ server.on("error", (err) => {
 });
 server.listen(config.workerPort, config.workerHost, () => {
   mkdirSync3(config.dataDir, { recursive: true, mode: 448 });
-  writeFileSync2(join3(config.dataDir, "worker.pid"), String(process.pid), { mode: 384 });
+  writeFileSync2(join4(config.dataDir, "worker.pid"), String(process.pid), { mode: 384 });
   void embedder.warmup();
   process.stderr.write(`claude-mem-vec worker on ${config.workerHost}:${config.workerPort}
 `);

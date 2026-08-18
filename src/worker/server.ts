@@ -4,7 +4,8 @@ import { join } from 'node:path';
 import { loadConfig } from '../config.ts';
 import { LocalEmbeddingProvider } from '../embed/local.ts';
 import { openBackend } from '../storage/index.ts';
-import { findHints, renderHintBlock } from '../skills/hints.ts';
+import { decideHints, renderHintBlock } from '../skills/hints.ts';
+import { appendHintLog, buildEntry } from '../skills/hint-log.ts';
 import { ensureToken, originIsSafe, tokenMatches } from './token.ts';
 
 const MAX_BODY_BYTES = 256 * 1024; // S8
@@ -64,12 +65,20 @@ const server = createServer((req, res) => {
           const prompt = typeof body.prompt === 'string' ? body.prompt : '';
           if (prompt.trim().length < 8) return send(res, 200, { block: '', hints: [] });
 
-          const hints = await findHints(backend, embedder, prompt, {
-            project: typeof body.project === 'string' ? body.project : undefined,
+          const project = typeof body.project === 'string' ? body.project : 'unknown';
+          const decision = await decideHints(backend, embedder, prompt, {
+            project,
             maxDistance: config.hintMaxDistance,
             limit: config.hintLimit,
           });
-          return send(res, 200, { block: renderHintBlock(hints), hints });
+
+          if (config.hintLog) {
+            appendHintLog(config.dataDir, buildEntry({ project, prompt, ...decision }));
+          }
+          return send(res, 200, {
+            block: renderHintBlock(decision.hints),
+            hints: decision.hints,
+          });
         }
 
         default:

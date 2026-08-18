@@ -49,7 +49,8 @@ function loadConfig(env = process.env) {
     contextObservations: int(env["CMV_CONTEXT_OBSERVATIONS"], 30),
     hintLimit: int(env["CMV_SKILL_HINT_LIMIT"], DEFAULT_HINT_LIMIT),
     hintMaxDistance: Number(env["CMV_SKILL_HINT_THRESHOLD"] ?? DEFAULT_MAX_DISTANCE),
-    excludedProjects: list(env["CMV_EXCLUDED_PROJECTS"], [])
+    excludedProjects: list(env["CMV_EXCLUDED_PROJECTS"], []),
+    hintLog: (env["CMV_HINT_LOG"] ?? "on").toLowerCase() !== "off"
   };
 }
 var projectFromCwd = (cwd) => cwd.split(/[\\/]/).filter(Boolean).pop() ?? "unknown";

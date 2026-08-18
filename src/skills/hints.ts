@@ -9,6 +9,14 @@ export interface HintOptions {
   readonly limit?: number;
 }
 
+/** What the gate saw, for logging and for `cmv skills why`. */
+export interface HintDecision {
+  readonly hints: readonly Hint[];
+  readonly nearest: number | null;
+  readonly threshold: number;
+  readonly nearMisses: readonly { name: string; distance: number }[];
+}
+
 export interface Hint {
   readonly name: string;
   readonly description: string;
@@ -50,7 +58,20 @@ export async function findHints(
   embedder: EmbeddingProvider,
   prompt: string,
   opts: HintOptions = {},
-): Promise<Hint[]> {
+): Promise<readonly Hint[]> {
+  return (await decideHints(backend, embedder, prompt, opts)).hints;
+}
+
+/**
+ * The same policy as findHints, but returning what the gate observed rather than
+ * only its verdict — so a caller can log why nothing fired.
+ */
+export async function decideHints(
+  backend: StorageBackend,
+  embedder: EmbeddingProvider,
+  prompt: string,
+  opts: HintOptions = {},
+): Promise<HintDecision> {
   const limit = Math.min(opts.limit ?? DEFAULT_HINT_LIMIT, 10);
   const maxDistance = opts.maxDistance ?? DEFAULT_MAX_DISTANCE;
 
@@ -64,10 +85,20 @@ export async function findHints(
   // Without a vector there is no way to tell "nothing matches" from "no shared
   // words", and lexical search answers nearly every prompt. Silence is the safe
   // failure; hinting on everything is the one that trains users to ignore hints.
-  if (!vector) return [];
+  if (!vector) return { hints: [], nearest: null, threshold: maxDistance, nearMisses: [] };
 
   const nearest = await backend.nearestSkillDistance(vector);
-  if (nearest === null || nearest > maxDistance) return [];
+  if (nearest === null || nearest > maxDistance) {
+    // Record what was closest even on a miss: those are the rows that argue for
+    // moving the threshold, and they are invisible otherwise.
+    const near = await backend.vectorSkillRank(vector, 3);
+    const nearMisses = [];
+    for (const hit of near) {
+      const skill = await backend.getSkillById(hit.id);
+      if (skill && hit.distance !== null) nearMisses.push({ name: skill.name, distance: hit.distance });
+    }
+    return { hints: [], nearest, threshold: maxDistance, nearMisses };
+  }
 
   // BM25 order, falling back to vector order when the prompt shares no vocabulary.
   const lexical = await backend.lexicalSkillRank(prompt, limit * 4);
@@ -96,7 +127,7 @@ export async function findHints(
     });
     if (hints.length >= limit) break;
   }
-  return hints;
+  return { hints, nearest, threshold: maxDistance, nearMisses: [] };
 }
 
 /**

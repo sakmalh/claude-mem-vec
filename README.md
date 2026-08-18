@@ -190,7 +190,8 @@ changing models. See [`docs/threshold-calibration.md`](docs/threshold-calibratio
 | `cmv skills pull <name> [dir]` | Materialize to `.claude/skills/<name>/` |
 | `cmv skills enable\|disable <name>` | Keep a skill but stop hinting it |
 | `cmv skills rm <name>` | Delete |
-| `cmv skills stats` | Fetch counts — which skills earn their keep |
+| `cmv skills stats` | Fetch counts — which skills Claude actually loaded |
+| `cmv log [n]` | Recent gate decisions — what fired, and what nearly did |
 | `cmv import --from-claude-mem [path]` | Import observations from a claude-mem database |
 | `cmv reindex` | Re-embed every skill with the current model |
 | `cmv doctor` | Check the install: database, model, worker, registry |
@@ -259,6 +260,7 @@ All optional. The defaults require no setup.
 | `CMV_SKILL_HINT_THRESHOLD` | `0.78` | Max cosine distance before hinting anything |
 | `CMV_SKILL_HINT_LIMIT` | `3` | Maximum hints per prompt |
 | `CMV_EXCLUDED_PROJECTS` | none | Comma-separated projects to skip entirely |
+| `CMV_HINT_LOG` | `on` | Set `off` to stop recording gate decisions |
 
 ## Security
 
