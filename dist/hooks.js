@@ -79,9 +79,12 @@ async function readStdin() {
   if (chunks.length === 0) return {};
   return JSON.parse(Buffer.concat(chunks).toString("utf8"));
 }
+function workerEntry(here) {
+  return here.endsWith("dist") ? join3(here, "worker.js") : join3(here, "..", "worker", "server.ts");
+}
 function startWorker() {
   const here = dirname(fileURLToPath(import.meta.url));
-  const child = spawn(process.execPath, [join3(here, "..", "worker", "server.ts")], {
+  const child = spawn(process.execPath, [workerEntry(here)], {
     detached: true,
     stdio: "ignore",
     env: process.env
