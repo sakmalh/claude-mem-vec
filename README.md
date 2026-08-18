@@ -171,11 +171,15 @@ changing models. See [`docs/threshold-calibration.md`](docs/threshold-calibratio
 | `cmv skills search <query>` | Search the registry directly |
 | `cmv skills why "<prompt>"` | **Explain what would be hinted, and why** |
 | `cmv skills dupes` | Find skills that say the same thing under different names |
+| `cmv skills diff <name> <dir>` | Show what a push would change — the review step `--force` depends on |
 | `cmv skills pull <name> [dir]` | Materialize to `.claude/skills/<name>/` |
 | `cmv skills enable\|disable <name>` | Keep a skill but stop hinting it |
 | `cmv skills rm <name>` | Delete |
 | `cmv skills stats` | Fetch counts — which skills earn their keep |
 | `cmv import --from-claude-mem [path]` | Import observations from a claude-mem database |
+| `cmv reindex` | Re-embed every skill with the current model |
+| `cmv doctor` | Check the install: database, model, worker, registry |
+| `cmv --version` | Print the version |
 
 `cmv skills why` is the one to reach for when tuning. It shows the gate decision,
 the BM25 ranking inside it, and the near misses that did *not* pass — which is what
@@ -252,8 +256,9 @@ boundary. Full model in [`docs/security.md`](docs/security.md); the short versio
 
 - **Hints carry names and descriptions only.** Bodies enter context solely through
   an explicit `get_skill` call. This is the primary control, not an optimisation.
-- **Skill bodies are never updated silently.** A changed body needs `--force`, and
-  the previous version is retained.
+- **Skill bodies are never updated silently.** A changed body is refused, and the
+  refusal points at `cmv skills diff` so the change can actually be reviewed before
+  `--force`. A review step you cannot perform is not a control.
 - **Registry file paths are validated on push *and* on pull.** The database is not
   treated as trusted — a shared registry or a restored backup can introduce rows
   this process never checked.

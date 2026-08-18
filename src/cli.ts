@@ -3,7 +3,7 @@ import { readdirSync, existsSync, statSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { loadConfig, projectFromCwd } from './config.ts';
-import { openDb, assertEmbeddingModel } from './db/open.ts';
+import { openDb, assertEmbeddingModel, rowid, transaction } from './db/open.ts';
 import { LocalEmbeddingProvider } from './embed/local.ts';
 import { readSkillDir } from './skills/read.ts';
 import {
@@ -14,6 +14,7 @@ import { findHints } from './skills/hints.ts';
 import { openBackend } from './storage/index.ts';
 import { readToken } from './worker/token.ts';
 import { findDuplicates, formatDuplicateWarning } from './skills/duplicates.ts';
+import { diffLines, render, summarize } from './skills/diff.ts';
 import { importFromClaudeMem } from './db/import-claude-mem.ts';
 import { SqliteBackend } from './storage/sqlite-backend.ts';
 import { searchSkills } from './search/hybrid.ts';
@@ -57,6 +58,8 @@ const USAGE = `cmv — claude-mem-vec v${VERSION}
   skills enable|disable <name>
   skills stats             Fetch counts per skill
   skills dupes             Find skills that say the same thing under different names
+  skills diff <name> <dir> Show what pushing <dir> would change (review before --force)
+  reindex                  Re-embed every skill with the current model
 
   doctor                   Check the install: database, model, worker, registry
   --version                Print the version
@@ -124,6 +127,33 @@ async function cmdPush(dirs: string[], flags: Flags): Promise<void> {
  * rather than what should be, and never throws — a diagnostic that dies on the
  * first problem cannot report the rest.
  */
+/**
+ * Re-embeds every skill with the currently configured model.
+ *
+ * Vectors from different models are not comparable, so a model change invalidates
+ * the whole registry; assertEmbeddingModel refuses to open until this has run.
+ */
+async function cmdReindex(): Promise<void> {
+  const d = openDb(config.dbPath);
+  const rows = d.prepare('SELECT id, name, description FROM skills ORDER BY id').all() as Array<{
+    id: number; name: string; description: string;
+  }>;
+  if (rows.length === 0) { console.log('registry is empty — nothing to reindex'); return; }
+
+  console.log(`re-embedding ${rows.length} skills with ${embedder.model}`);
+  const vectors = await embedder.embed(rows.map((r) => `${r.name}\n${r.description}`));
+
+  transaction(d, () => {
+    const del = d.prepare('DELETE FROM skills_vec WHERE skill_id = ?');
+    const ins = d.prepare('INSERT INTO skills_vec(skill_id, embedding) VALUES (?,?)');
+    rows.forEach((r, i) => { del.run(rowid(r.id)); ins.run(rowid(r.id), vectors[i]!); });
+    d.prepare('UPDATE skills SET embedding_model = ?').run(embedder.model);
+    d.prepare(`INSERT OR REPLACE INTO meta(k, v) VALUES ('embedding_model', ?)`).run(embedder.model);
+  });
+  console.log(`reindexed ${rows.length} skills`);
+  d.close();
+}
+
 async function cmdDoctor(): Promise<void> {
   const line = (ok: boolean | null, label: string, detail: string): void => {
     const mark = ok === null ? '·' : ok ? '✓' : '✗';
@@ -234,6 +264,7 @@ async function main(): Promise<void> {
     return;
   }
   if (group === 'doctor') return cmdDoctor();
+  if (group === 'reindex') return cmdReindex();
   if (group === 'import') return cmdImport(flags);
   if (group !== 'skills' || sub === undefined) {
     console.error(`unknown command: ${[group, sub].filter(Boolean).join(' ')}\n`);
@@ -310,6 +341,25 @@ async function main(): Promise<void> {
       if (!s) { console.error(`no skill named ${rest[0]}`); process.exitCode = 1; return; }
       setEnabled(d, s.id, sub === 'enable');
       console.log(`${sub}d ${s.name}`);
+      return;
+    }
+
+    case 'diff': {
+      const [name, dir] = rest;
+      if (!name || !dir) throw new Error('usage: cmv skills diff <name> <dir>');
+      const d = db();
+      const stored = getSkill(d, name, projectFromCwd(process.cwd()));
+      if (!stored) { console.error(`no skill named ${name}`); process.exitCode = 1; return; }
+
+      const incoming = readSkillDir(resolve(dir));
+      const lines = diffLines(stored.body, incoming.body);
+      const { added, removed } = summarize(lines);
+      if (added === 0 && removed === 0) { console.log(`${name}: no changes`); return; }
+
+      console.log(`${name}  v${stored.version} -> incoming   +${added} -${removed}\n`);
+      console.log(render(lines));
+      // Non-zero so a script can gate on "would this change anything".
+      process.exitCode = 1;
       return;
     }
 
