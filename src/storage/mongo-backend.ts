@@ -2,7 +2,7 @@ import { Binary, MongoClient, ObjectId, type Collection, type Db as MongoDb } fr
 import { LIMITS } from '../skills/limits.ts';
 import { SkillBodyChangedError, skillChecksum, type SkillRow } from '../skills/registry.ts';
 import type {
-  ListFilter, ScoredId, SkillId, StorageBackend, StoredFile,
+  ListFilter, ScoredId, SkillId, SkillStat, StorageBackend, StoredFile,
   UpsertSkillInput, UpsertSkillResult,
 } from './backend.ts';
 
@@ -334,6 +334,30 @@ export class MongoBackend implements StorageBackend {
       score: d.score,
       distance: 1 - (2 * d.score - 1),
     }));
+  }
+
+  async skillStats(): Promise<SkillStat[]> {
+    const docs = await this.#skills
+      .find({}, { projection: { name: 1, fetched_count: 1, last_fetched_at: 1 } })
+      .sort({ fetched_count: -1, name: 1 })
+      .toArray();
+    return docs.map((d) => ({
+      name: d.name,
+      fetched: d.fetched_count,
+      lastFetchedAt: d.last_fetched_at ? d.last_fetched_at.toISOString() : null,
+    }));
+  }
+
+  async replaceVector(id: SkillId, vector: Float32Array, embeddingModel: string): Promise<void> {
+    await this.#skills.updateOne(
+      { _id: new ObjectId(String(id)) },
+      { $set: { embedding: Binary.fromFloat32Array(vector), embedding_model: embeddingModel } },
+    );
+    await this.#db
+      .collection<{ _id: string; value: string }>('meta')
+      .updateOne({ _id: 'embedding_model' }, { $set: { value: embeddingModel } }, { upsert: true });
+    // Atlas reindexes asynchronously; callers that read straight after must wait.
+    await this.#awaitIndexState(id, true, 15_000);
   }
 
   /**

@@ -296,13 +296,6 @@ var init_open = __esm({
   }
 });
 
-// src/safety/paths.ts
-var init_paths = __esm({
-  "src/safety/paths.ts"() {
-    "use strict";
-  }
-});
-
 // src/skills/limits.ts
 var LIMITS;
 var init_limits = __esm({
@@ -466,7 +459,6 @@ var init_registry = __esm({
   "src/skills/registry.ts"() {
     "use strict";
     init_open();
-    init_paths();
     init_limits();
     SkillBodyChangedError = class extends Error {
       name = "SkillBodyChangedError";
@@ -754,6 +746,22 @@ var init_mongo_backend = __esm({
           score: d.score,
           distance: 1 - (2 * d.score - 1)
         }));
+      }
+      async skillStats() {
+        const docs = await this.#skills.find({}, { projection: { name: 1, fetched_count: 1, last_fetched_at: 1 } }).sort({ fetched_count: -1, name: 1 }).toArray();
+        return docs.map((d) => ({
+          name: d.name,
+          fetched: d.fetched_count,
+          lastFetchedAt: d.last_fetched_at ? d.last_fetched_at.toISOString() : null
+        }));
+      }
+      async replaceVector(id, vector, embeddingModel) {
+        await this.#skills.updateOne(
+          { _id: new ObjectId(String(id)) },
+          { $set: { embedding: Binary.fromFloat32Array(vector), embedding_model: embeddingModel } }
+        );
+        await this.#db.collection("meta").updateOne({ _id: "embedding_model" }, { $set: { value: embeddingModel } }, { upsert: true });
+        await this.#awaitIndexState(id, true, 15e3);
       }
       /**
        * Polls until a document's presence in the vector index matches `present`.
@@ -1093,6 +1101,23 @@ var SqliteBackend = class {
       score: h.score,
       distance: h.distance
     }));
+  }
+  async skillStats() {
+    const rows = this.db.prepare("SELECT name, fetched_count, last_fetched_at FROM skills ORDER BY fetched_count DESC, name").all();
+    return rows.map((r) => ({
+      name: r.name,
+      fetched: Number(r.fetched_count),
+      lastFetchedAt: r.last_fetched_at
+    }));
+  }
+  async replaceVector(id, vector, embeddingModel) {
+    const n = asNumber(id);
+    transaction(this.db, () => {
+      this.db.prepare("DELETE FROM skills_vec WHERE skill_id = ?").run(rowid(n));
+      this.db.prepare("INSERT INTO skills_vec(skill_id, embedding) VALUES (?,?)").run(rowid(n), vector);
+      this.db.prepare("UPDATE skills SET embedding_model = ? WHERE id = ?").run(embeddingModel, n);
+      this.db.prepare(`INSERT OR REPLACE INTO meta(k, v) VALUES ('embedding_model', ?)`).run(embeddingModel);
+    });
   }
   /** vec0 writes inside the same transaction as the row, so there is nothing to wait for. */
   async waitForVectorConsistency() {

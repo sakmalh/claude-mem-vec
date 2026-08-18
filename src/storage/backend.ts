@@ -41,6 +41,16 @@ export interface StorageBackend {
   /** Ascending cosine distance. Used to rank when lexical finds nothing. */
   vectorSkillRank(vector: Float32Array, limit: number): Promise<ScoredId[]>;
 
+  /** Fetch counts, most-used first — which skills actually earn their keep. */
+  skillStats(): Promise<SkillStat[]>;
+
+  /**
+   * Replaces a skill's stored vector without touching its content. Used by
+   * reindex after an embedding-model change, where the text is unchanged but
+   * every vector is invalid.
+   */
+  replaceVector(id: SkillId, vector: Float32Array, embeddingModel: string): Promise<void>;
+
   /**
    * Blocks until a just-written skill is visible to vector ranking.
    *
@@ -59,6 +69,12 @@ export interface ScoredId {
   readonly id: SkillId;
   readonly score: number;
   readonly distance: number | null;
+}
+
+export interface SkillStat {
+  readonly name: string;
+  readonly fetched: number;
+  readonly lastFetchedAt: string | null;
 }
 
 export interface StoredFile {

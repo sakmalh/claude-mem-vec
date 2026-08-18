@@ -14,13 +14,29 @@ var __export = (target, all) => {
     __defProp(target, name, { get: all[name], enumerable: true });
 };
 
+// src/skills/limits.ts
+var LIMITS;
+var init_limits = __esm({
+  "src/skills/limits.ts"() {
+    "use strict";
+    LIMITS = {
+      bodyBytes: 512 * 1024,
+      fileBytes: 2 * 1024 * 1024,
+      totalBytes: 8 * 1024 * 1024,
+      fileCount: 100,
+      descriptionChars: 2e3,
+      retainedVersions: 20
+    };
+  }
+});
+
 // src/db/schema.ts
-var SCHEMA_VERSION, EMBEDDING_DIM, V1, VEC_TABLES, MIGRATIONS;
+var SCHEMA_VERSION, EMBEDDING_DIM2, V1, VEC_TABLES, MIGRATIONS;
 var init_schema = __esm({
   "src/db/schema.ts"() {
     "use strict";
     SCHEMA_VERSION = 1;
-    EMBEDDING_DIM = 384;
+    EMBEDDING_DIM2 = 384;
     V1 = `
 CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
 
@@ -198,11 +214,11 @@ CREATE INDEX ix_queue_claim ON queue(status, created_at_epoch);
 CREATE VIRTUAL TABLE IF NOT EXISTS observations_vec USING vec0(
   observation_id INTEGER PRIMARY KEY,
   project TEXT PARTITION KEY,
-  embedding FLOAT[${EMBEDDING_DIM}] distance_metric=cosine);
+  embedding FLOAT[${EMBEDDING_DIM2}] distance_metric=cosine);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS skills_vec USING vec0(
   skill_id INTEGER PRIMARY KEY,
-  embedding FLOAT[${EMBEDDING_DIM}] distance_metric=cosine);
+  embedding FLOAT[${EMBEDDING_DIM2}] distance_metric=cosine);
 `;
     MIGRATIONS = [V1];
   }
@@ -213,14 +229,14 @@ import { DatabaseSync } from "node:sqlite";
 import { chmodSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import * as sqliteVec from "sqlite-vec";
-function transaction(db2, fn) {
-  db2.exec("BEGIN IMMEDIATE");
+function transaction(db, fn) {
+  db.exec("BEGIN IMMEDIATE");
   try {
     const result = fn();
-    db2.exec("COMMIT");
+    db.exec("COMMIT");
     return result;
   } catch (err) {
-    db2.exec("ROLLBACK");
+    db.exec("ROLLBACK");
     throw err;
   }
 }
@@ -229,25 +245,25 @@ function openDb(path, opts = {}) {
   if (!inMemory) {
     mkdirSync(dirname(path), { recursive: true, mode: 448 });
   }
-  const db2 = new DatabaseSync(path, { allowExtension: true });
-  db2.enableLoadExtension(true);
-  sqliteVec.load(db2);
-  db2.enableLoadExtension(false);
-  db2.exec("PRAGMA busy_timeout = 5000");
-  db2.exec("PRAGMA journal_mode = WAL");
-  db2.exec("PRAGMA foreign_keys = ON");
-  db2.exec("PRAGMA synchronous = NORMAL");
-  migrate(db2);
+  const db = new DatabaseSync(path, { allowExtension: true });
+  db.enableLoadExtension(true);
+  sqliteVec.load(db);
+  db.enableLoadExtension(false);
+  db.exec("PRAGMA busy_timeout = 5000");
+  db.exec("PRAGMA journal_mode = WAL");
+  db.exec("PRAGMA foreign_keys = ON");
+  db.exec("PRAGMA synchronous = NORMAL");
+  migrate(db);
   if (!inMemory && !opts.unsafePermissions) {
     chmodSync(dirname(path), 448);
     chmodSync(path, 384);
   }
-  return db2;
+  return db;
 }
-function readVersion(db2) {
-  const hasMeta = db2.prepare(`SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'`).get();
+function readVersion(db) {
+  const hasMeta = db.prepare(`SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'`).get();
   if (!hasMeta) return 0;
-  const row = db2.prepare(`SELECT v FROM meta WHERE k='schema_version'`).get();
+  const row = db.prepare(`SELECT v FROM meta WHERE k='schema_version'`).get();
   return Number(row?.v ?? 0);
 }
 function assertNotNewer(current) {
@@ -257,29 +273,29 @@ function assertNotNewer(current) {
     );
   }
 }
-function migrate(db2) {
-  assertNotNewer(readVersion(db2));
-  if (readVersion(db2) < SCHEMA_VERSION) {
-    transaction(db2, () => {
-      const current = readVersion(db2);
+function migrate(db) {
+  assertNotNewer(readVersion(db));
+  if (readVersion(db) < SCHEMA_VERSION) {
+    transaction(db, () => {
+      const current = readVersion(db);
       assertNotNewer(current);
-      for (let v = current; v < SCHEMA_VERSION; v++) db2.exec(MIGRATIONS[v]);
+      for (let v = current; v < SCHEMA_VERSION; v++) db.exec(MIGRATIONS[v]);
       if (current < SCHEMA_VERSION) {
-        db2.prepare(`INSERT OR REPLACE INTO meta(k, v) VALUES ('schema_version', ?)`).run(
+        db.prepare(`INSERT OR REPLACE INTO meta(k, v) VALUES ('schema_version', ?)`).run(
           String(SCHEMA_VERSION)
         );
       }
     });
   }
-  db2.exec(VEC_TABLES);
-  db2.prepare(`INSERT OR IGNORE INTO meta(k, v) VALUES ('embedding_dim', ?)`).run(
-    String(EMBEDDING_DIM)
+  db.exec(VEC_TABLES);
+  db.prepare(`INSERT OR IGNORE INTO meta(k, v) VALUES ('embedding_dim', ?)`).run(
+    String(EMBEDDING_DIM2)
   );
 }
-function assertEmbeddingModel(db2, model) {
-  const row = db2.prepare(`SELECT v FROM meta WHERE k='embedding_model'`).get();
+function assertEmbeddingModel(db, model) {
+  const row = db.prepare(`SELECT v FROM meta WHERE k='embedding_model'`).get();
   if (!row) {
-    db2.prepare(`INSERT INTO meta(k, v) VALUES ('embedding_model', ?)`).run(model);
+    db.prepare(`INSERT INTO meta(k, v) VALUES ('embedding_model', ?)`).run(model);
     return;
   }
   if (row.v !== model) {
@@ -297,72 +313,9 @@ var init_open = __esm({
   }
 });
 
-// src/safety/paths.ts
-import { isAbsolute, normalize, resolve, sep } from "node:path";
-function assertSafeRelativePath(p) {
-  if (p.length === 0) throw new UnsafePathError(p, "empty");
-  if (p.length > 255) throw new UnsafePathError(p, "too long");
-  if (/%[0-9a-f]{2}/i.test(p)) throw new UnsafePathError(p, "percent-encoded");
-  if (p.includes("\0")) throw new UnsafePathError(p, "null byte");
-  if (isAbsolute(p) || p.startsWith("/") || p.startsWith("\\")) {
-    throw new UnsafePathError(p, "absolute");
-  }
-  if (/^[a-z]:/i.test(p)) throw new UnsafePathError(p, "windows drive letter");
-  const segments = p.split(/[\\/]/);
-  if (segments.includes("..")) throw new UnsafePathError(p, "parent traversal");
-  if (segments.some((s) => s === "" || s === ".")) {
-    throw new UnsafePathError(p, "empty or dot segment");
-  }
-  if (normalize(p) !== p.split("\\").join("/")) {
-    throw new UnsafePathError(p, "not normalized");
-  }
-  return p;
-}
-function resolveWithin(destDir, relPath) {
-  assertSafeRelativePath(relPath);
-  const base = resolve(destDir);
-  const full = resolve(base, relPath);
-  if (full !== base && !full.startsWith(base + sep)) {
-    throw new UnsafePathError(relPath, `escapes ${base}`);
-  }
-  return full;
-}
-var UnsafePathError;
-var init_paths = __esm({
-  "src/safety/paths.ts"() {
-    "use strict";
-    UnsafePathError = class extends Error {
-      path;
-      constructor(path, reason) {
-        super(`Unsafe skill file path ${JSON.stringify(path)}: ${reason}`);
-        this.name = "UnsafePathError";
-        this.path = path;
-      }
-    };
-  }
-});
-
-// src/skills/limits.ts
-var LIMITS;
-var init_limits = __esm({
-  "src/skills/limits.ts"() {
-    "use strict";
-    LIMITS = {
-      bodyBytes: 512 * 1024,
-      fileBytes: 2 * 1024 * 1024,
-      totalBytes: 8 * 1024 * 1024,
-      fileCount: 100,
-      descriptionChars: 2e3,
-      retainedVersions: 20
-    };
-  }
-});
-
 // src/skills/registry.ts
 import { createHash } from "node:crypto";
-import { mkdirSync as mkdirSync2, writeFileSync } from "node:fs";
-import { dirname as dirname2 } from "node:path";
-async function pushSkill(db2, embedder2, src, opts = {}) {
+async function pushSkill(db, embedder2, src, opts = {}) {
   const scope = opts.scope ?? "global";
   const project = scope === "project" ? opts.project ?? null : null;
   if (scope === "project" && !project) {
@@ -372,7 +325,7 @@ async function pushSkill(db2, embedder2, src, opts = {}) {
   const tags = opts.tags ?? src.frontmatter.tags;
   const checksum = skillChecksum(src);
   const now = (/* @__PURE__ */ new Date()).toISOString();
-  const existing = db2.prepare(
+  const existing = db.prepare(
     `SELECT id, version, checksum, body FROM skills
         WHERE name = ? AND scope = ? AND COALESCE(project,'') = COALESCE(?,'')`
   ).get(name, scope, project);
@@ -391,11 +344,11 @@ async function pushSkill(db2, embedder2, src, opts = {}) {
   const vector = (await embedder2.embed([embeddingTextFor(name, description)]))[0];
   if (!vector) throw new Error(`Embedding provider returned no vector for skill "${name}"`);
   const version = existing ? Number(existing.version) + 1 : 1;
-  const result = transaction(db2, () => {
+  const result = transaction(db, () => {
     let id;
     if (existing) {
       id = Number(existing.id);
-      db2.prepare(
+      db.prepare(
         `UPDATE skills SET description=?, body=?, tags=?, version=?, checksum=?,
                            source=?, source_type=?, embedding_model=?, updated_at=?
           WHERE id=?`
@@ -412,7 +365,7 @@ async function pushSkill(db2, embedder2, src, opts = {}) {
         id
       );
     } else {
-      db2.prepare(
+      db.prepare(
         `INSERT INTO skills(name,description,body,scope,project,tags,version,checksum,
                             source,source_type,embedding_model,created_at,updated_at)
          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`
@@ -431,27 +384,27 @@ async function pushSkill(db2, embedder2, src, opts = {}) {
         now,
         now
       );
-      id = Number(db2.prepare("SELECT last_insert_rowid() AS id").get()["id"]);
+      id = Number(db.prepare("SELECT last_insert_rowid() AS id").get()["id"]);
     }
-    db2.prepare(
+    db.prepare(
       `INSERT OR REPLACE INTO skill_versions(skill_id,version,body,checksum,created_at)
        VALUES (?,?,?,?,?)`
     ).run(id, version, src.body, checksum, now);
-    db2.prepare(
+    db.prepare(
       `DELETE FROM skill_versions WHERE skill_id=? AND version <= ?`
     ).run(id, version - LIMITS.retainedVersions);
-    db2.prepare("DELETE FROM skill_files WHERE skill_id=?").run(id);
-    const insFile = db2.prepare(
+    db.prepare("DELETE FROM skill_files WHERE skill_id=?").run(id);
+    const insFile = db.prepare(
       "INSERT INTO skill_files(skill_id,path,content,encoding,bytes) VALUES (?,?,?,?,?)"
     );
     for (const f of src.files) {
       insFile.run(id, f.path, f.content, f.encoding, f.content.byteLength);
     }
-    db2.prepare("DELETE FROM skills_vec WHERE skill_id = ?").run(rowid(id));
-    db2.prepare("INSERT INTO skills_vec(skill_id, embedding) VALUES (?,?)").run(rowid(id), vector);
+    db.prepare("DELETE FROM skills_vec WHERE skill_id = ?").run(rowid(id));
+    db.prepare("INSERT INTO skills_vec(skill_id, embedding) VALUES (?,?)").run(rowid(id), vector);
     return id;
   });
-  const shadowsGlobal = scope === "project" && db2.prepare(`SELECT 1 FROM skills WHERE name=? AND scope='global'`).get(name) !== void 0;
+  const shadowsGlobal = scope === "project" && db.prepare(`SELECT 1 FROM skills WHERE name=? AND scope='global'`).get(name) !== void 0;
   return {
     id: result,
     name,
@@ -460,8 +413,8 @@ async function pushSkill(db2, embedder2, src, opts = {}) {
     shadowsGlobal
   };
 }
-function getSkill(db2, name, project) {
-  const row = db2.prepare(
+function getSkill(db, name, project) {
+  const row = db.prepare(
     `SELECT * FROM skills
         WHERE name = ?
           AND (scope='global' OR (scope='project' AND project = ?))
@@ -470,11 +423,11 @@ function getSkill(db2, name, project) {
   ).get(name, project ?? null);
   return row ? toRow(row) : null;
 }
-function getSkillById(db2, id) {
-  const row = db2.prepare("SELECT * FROM skills WHERE id = ?").get(id);
+function getSkillById(db, id) {
+  const row = db.prepare("SELECT * FROM skills WHERE id = ?").get(id);
   return row ? toRow(row) : null;
 }
-function listSkills(db2, filter = {}) {
+function listSkills(db, filter = {}) {
   const where = [];
   const params = [];
   if (filter.scope) {
@@ -486,45 +439,27 @@ function listSkills(db2, filter = {}) {
     params.push(filter.project);
   }
   const sql = `SELECT * FROM skills ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY name`;
-  return db2.prepare(sql).all(...params).map(toRow);
+  return db.prepare(sql).all(...params).map(toRow);
 }
-function removeSkill(db2, id) {
-  transaction(db2, () => {
-    db2.prepare("DELETE FROM skills_vec WHERE skill_id = ?").run(rowid(id));
-    db2.prepare("DELETE FROM skills WHERE id = ?").run(id);
+function removeSkill(db, id) {
+  transaction(db, () => {
+    db.prepare("DELETE FROM skills_vec WHERE skill_id = ?").run(rowid(id));
+    db.prepare("DELETE FROM skills WHERE id = ?").run(id);
   });
 }
-function setEnabled(db2, id, enabled) {
-  db2.prepare("UPDATE skills SET enabled = ? WHERE id = ?").run(enabled ? 1 : 0, id);
+function setEnabled(db, id, enabled) {
+  db.prepare("UPDATE skills SET enabled = ? WHERE id = ?").run(enabled ? 1 : 0, id);
 }
-function recordFetch(db2, id) {
-  db2.prepare(
+function recordFetch(db, id) {
+  db.prepare(
     "UPDATE skills SET fetched_count = fetched_count + 1, last_fetched_at = ? WHERE id = ?"
   ).run((/* @__PURE__ */ new Date()).toISOString(), id);
-}
-function materializeSkill(db2, id, destDir) {
-  const skill = getSkillById(db2, id);
-  if (!skill) throw new Error(`No skill with id ${id}`);
-  const written = [];
-  const skillMd = resolveWithin(destDir, "SKILL.md");
-  mkdirSync2(dirname2(skillMd), { recursive: true });
-  writeFileSync(skillMd, skill.body, "utf8");
-  written.push(skillMd);
-  const files = db2.prepare("SELECT path, content, encoding FROM skill_files WHERE skill_id = ? ORDER BY path").all(id);
-  for (const f of files) {
-    const target = resolveWithin(destDir, f.path);
-    mkdirSync2(dirname2(target), { recursive: true });
-    writeFileSync(target, Buffer.from(f.content));
-    written.push(target);
-  }
-  return written;
 }
 var SkillBodyChangedError, embeddingTextFor, skillChecksum, toRow;
 var init_registry = __esm({
   "src/skills/registry.ts"() {
     "use strict";
     init_open();
-    init_paths();
     init_limits();
     SkillBodyChangedError = class extends Error {
       name = "SkillBodyChangedError";
@@ -813,6 +748,22 @@ var init_mongo_backend = __esm({
           distance: 1 - (2 * d.score - 1)
         }));
       }
+      async skillStats() {
+        const docs = await this.#skills.find({}, { projection: { name: 1, fetched_count: 1, last_fetched_at: 1 } }).sort({ fetched_count: -1, name: 1 }).toArray();
+        return docs.map((d) => ({
+          name: d.name,
+          fetched: d.fetched_count,
+          lastFetchedAt: d.last_fetched_at ? d.last_fetched_at.toISOString() : null
+        }));
+      }
+      async replaceVector(id, vector, embeddingModel) {
+        await this.#skills.updateOne(
+          { _id: new ObjectId(String(id)) },
+          { $set: { embedding: Binary.fromFloat32Array(vector), embedding_model: embeddingModel } }
+        );
+        await this.#db.collection("meta").updateOne({ _id: "embedding_model" }, { $set: { value: embeddingModel } }, { upsert: true });
+        await this.#awaitIndexState(id, true, 15e3);
+      }
       /**
        * Polls until a document's presence in the vector index matches `present`.
        *
@@ -944,17 +895,14 @@ function loadConfig(env = process.env) {
 }
 var projectFromCwd = (cwd) => cwd.split(/[\\/]/).filter(Boolean).pop() ?? "unknown";
 
-// src/cli.ts
-init_open();
-
 // src/embed/index.ts
 var EMBEDDING_MODEL = "Xenova/all-MiniLM-L6-v2";
-var EMBEDDING_DIM2 = 384;
+var EMBEDDING_DIM = 384;
 
 // src/embed/local.ts
 var LocalEmbeddingProvider = class {
   model = EMBEDDING_MODEL;
-  dim = EMBEDDING_DIM2;
+  dim = EMBEDDING_DIM;
   #extractor = null;
   #load() {
     this.#extractor ??= import("@huggingface/transformers").then(
@@ -971,8 +919,8 @@ var LocalEmbeddingProvider = class {
     const extractor = await this.#load();
     const out = await extractor(texts, { pooling: "mean", normalize: true });
     return out.tolist().map((v) => {
-      if (v.length !== EMBEDDING_DIM2) {
-        throw new Error(`Expected ${EMBEDDING_DIM2} dims, got ${v.length}`);
+      if (v.length !== EMBEDDING_DIM) {
+        throw new Error(`Expected ${EMBEDDING_DIM} dims, got ${v.length}`);
       }
       return Float32Array.from(v);
     });
@@ -980,9 +928,47 @@ var LocalEmbeddingProvider = class {
 };
 
 // src/skills/read.ts
-init_paths();
 import { readFileSync, readdirSync, lstatSync } from "node:fs";
 import { join as join2, relative, sep as sep2 } from "node:path";
+
+// src/safety/paths.ts
+import { isAbsolute, normalize, resolve, sep } from "node:path";
+var UnsafePathError = class extends Error {
+  path;
+  constructor(path, reason) {
+    super(`Unsafe skill file path ${JSON.stringify(path)}: ${reason}`);
+    this.name = "UnsafePathError";
+    this.path = path;
+  }
+};
+function assertSafeRelativePath(p) {
+  if (p.length === 0) throw new UnsafePathError(p, "empty");
+  if (p.length > 255) throw new UnsafePathError(p, "too long");
+  if (/%[0-9a-f]{2}/i.test(p)) throw new UnsafePathError(p, "percent-encoded");
+  if (p.includes("\0")) throw new UnsafePathError(p, "null byte");
+  if (isAbsolute(p) || p.startsWith("/") || p.startsWith("\\")) {
+    throw new UnsafePathError(p, "absolute");
+  }
+  if (/^[a-z]:/i.test(p)) throw new UnsafePathError(p, "windows drive letter");
+  const segments = p.split(/[\\/]/);
+  if (segments.includes("..")) throw new UnsafePathError(p, "parent traversal");
+  if (segments.some((s) => s === "" || s === ".")) {
+    throw new UnsafePathError(p, "empty or dot segment");
+  }
+  if (normalize(p) !== p.split("\\").join("/")) {
+    throw new UnsafePathError(p, "not normalized");
+  }
+  return p;
+}
+function resolveWithin(destDir, relPath) {
+  assertSafeRelativePath(relPath);
+  const base = resolve(destDir);
+  const full = resolve(base, relPath);
+  if (full !== base && !full.startsWith(base + sep)) {
+    throw new UnsafePathError(relPath, `escapes ${base}`);
+  }
+  return full;
+}
 
 // src/skills/frontmatter.ts
 var FrontmatterError = class extends Error {
@@ -1086,6 +1072,26 @@ function readSkillDir(dir) {
 // src/cli.ts
 init_registry();
 
+// src/skills/materialize.ts
+import { mkdirSync as mkdirSync2, writeFileSync } from "node:fs";
+import { dirname as dirname2 } from "node:path";
+async function materializeSkill(backend, id, destDir) {
+  const skill = await backend.getSkillById(id);
+  if (!skill) throw new Error(`No skill with id ${String(id)}`);
+  const written = [];
+  const skillMd = resolveWithin(destDir, "SKILL.md");
+  mkdirSync2(dirname2(skillMd), { recursive: true });
+  writeFileSync(skillMd, skill.body, "utf8");
+  written.push(skillMd);
+  for (const f of await backend.skillFiles(id)) {
+    const target = resolveWithin(destDir, f.path);
+    mkdirSync2(dirname2(target), { recursive: true });
+    writeFileSync(target, f.content);
+    written.push(target);
+  }
+  return written;
+}
+
 // src/storage/sqlite-backend.ts
 init_open();
 
@@ -1100,8 +1106,8 @@ function toFtsQuery(raw) {
 var RRF_K = 60;
 var ARM_LIMIT = 50;
 var clampLimit = (n) => Math.min(Math.max(Math.trunc(n ?? 10), 1), 100);
-function searchSkills(db2, queryText, queryVector, opts = {}) {
-  return fuse(db2, {
+function searchSkills(db, queryText, queryVector, opts = {}) {
+  return fuse(db, {
     vecSql: `SELECT v.skill_id AS id, v.distance,
                     ROW_NUMBER() OVER (ORDER BY v.distance) AS rank
                FROM skills_vec v
@@ -1118,7 +1124,7 @@ function searchSkills(db2, queryText, queryVector, opts = {}) {
     opts
   });
 }
-function fuse(db2, spec) {
+function fuse(db, spec) {
   const { opts } = spec;
   const limit = clampLimit(opts.limit);
   const ftsQuery = toFtsQuery(spec.queryText);
@@ -1147,7 +1153,7 @@ function fuse(db2, spec) {
        ${spec.extraFilter ? `AND ${spec.extraFilter}` : ""}
      ORDER BY score DESC, s.id ASC
      LIMIT ${limit}`;
-  const rows = db2.prepare(sql).all(params);
+  const rows = db.prepare(sql).all(params);
   const withinGate = (r) => opts.maxDistance === void 0 || r.distance !== null && r.distance <= opts.maxDistance;
   return rows.filter(withinGate).map((r) => ({
     id: Number(r.id),
@@ -1242,6 +1248,23 @@ var SqliteBackend = class {
       score: h.score,
       distance: h.distance
     }));
+  }
+  async skillStats() {
+    const rows = this.db.prepare("SELECT name, fetched_count, last_fetched_at FROM skills ORDER BY fetched_count DESC, name").all();
+    return rows.map((r) => ({
+      name: r.name,
+      fetched: Number(r.fetched_count),
+      lastFetchedAt: r.last_fetched_at
+    }));
+  }
+  async replaceVector(id, vector, embeddingModel) {
+    const n = asNumber(id);
+    transaction(this.db, () => {
+      this.db.prepare("DELETE FROM skills_vec WHERE skill_id = ?").run(rowid(n));
+      this.db.prepare("INSERT INTO skills_vec(skill_id, embedding) VALUES (?,?)").run(rowid(n), vector);
+      this.db.prepare("UPDATE skills SET embedding_model = ? WHERE id = ?").run(embeddingModel, n);
+      this.db.prepare(`INSERT OR REPLACE INTO meta(k, v) VALUES ('embedding_model', ?)`).run(embeddingModel);
+    });
   }
   /** vec0 writes inside the same transaction as the row, so there is nothing to wait for. */
   async waitForVectorConsistency() {
@@ -1412,24 +1435,24 @@ function observationEmbeddingText(r) {
   })();
   return [r.title, r.subtitle, facts, r.narrative].filter(Boolean).join("\n");
 }
-async function importFromClaudeMem(db2, embedder2, sourcePath, opts = {}) {
+async function importFromClaudeMem(db, embedder2, sourcePath, opts = {}) {
   if (!existsSync2(sourcePath)) throw new Error(`No claude-mem database at ${sourcePath}`);
-  db2.exec(`ATTACH DATABASE '${sourcePath.replace(/'/g, "''")}' AS cm`);
+  db.exec(`ATTACH DATABASE '${sourcePath.replace(/'/g, "''")}' AS cm`);
   try {
-    const sessions = db2.prepare(
+    const sessions = db.prepare(
       `SELECT DISTINCT s.memory_session_id AS id, s.project, s.custom_title AS title,
                 s.started_at_epoch
            FROM cm.sdk_sessions s
           WHERE s.memory_session_id IS NOT NULL`
     ).all();
-    const insSession = db2.prepare(
+    const insSession = db.prepare(
       `INSERT OR IGNORE INTO sessions(session_id, project, cwd, title, status, started_at_epoch)
        VALUES (?,?,NULL,?,'completed',?)`
     );
-    transaction(db2, () => {
+    transaction(db, () => {
       for (const s of sessions) insSession.run(s.id, s.project, s.title, s.started_at_epoch);
     });
-    const rows = db2.prepare(
+    const rows = db.prepare(
       `SELECT o.memory_session_id, o.project, o.type, o.title, o.subtitle, o.facts,
                 o.narrative, o.concepts, o.files_read, o.files_modified, o.prompt_number,
                 o.content_hash, o.generated_by_model, o.created_at, o.created_at_epoch
@@ -1441,14 +1464,14 @@ async function importFromClaudeMem(db2, embedder2, sourcePath, opts = {}) {
     let skipped = 0;
     let redactedCount = 0;
     const batchSize = opts.batchSize ?? 64;
-    const insObs = db2.prepare(
+    const insObs = db.prepare(
       `INSERT OR IGNORE INTO observations(
          session_id, project, cwd, type, title, subtitle, facts, narrative, concepts,
          files_read, files_modified, prompt_number, tool_use_id, content_hash,
          generated_by_model, embedding_text, embedding_model, created_at, created_at_epoch)
        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?,?,?,?,?)`
     );
-    const insVec = db2.prepare(
+    const insVec = db.prepare(
       "INSERT INTO observations_vec(observation_id, project, embedding) VALUES (?,?,?)"
     );
     for (let i = 0; i < rows.length; i += batchSize) {
@@ -1460,7 +1483,7 @@ async function importFromClaudeMem(db2, embedder2, sourcePath, opts = {}) {
         return { row: r, text };
       });
       const vectors = await embedder2.embed(prepared.map((p) => p.text));
-      transaction(db2, () => {
+      transaction(db, () => {
         for (let k = 0; k < prepared.length; k++) {
           const { row: r, text } = prepared[k];
           const hash = r.content_hash ?? `imported-${i + k}`;
@@ -1484,12 +1507,12 @@ async function importFromClaudeMem(db2, embedder2, sourcePath, opts = {}) {
             r.created_at ?? (/* @__PURE__ */ new Date()).toISOString(),
             r.created_at_epoch ?? Date.now()
           );
-          const changed = Number(db2.prepare("SELECT changes() AS c").get()["c"]);
+          const changed = Number(db.prepare("SELECT changes() AS c").get()["c"]);
           if (changed === 0) {
             skipped++;
             continue;
           }
-          const id = Number(db2.prepare("SELECT last_insert_rowid() AS id").get()["id"]);
+          const id = Number(db.prepare("SELECT last_insert_rowid() AS id").get()["id"]);
           insVec.run(rowid(id), r.project, vectors[k]);
           imported++;
         }
@@ -1498,11 +1521,12 @@ async function importFromClaudeMem(db2, embedder2, sourcePath, opts = {}) {
     }
     return { sessions: sessions.length, observations: imported, skipped, redacted: redactedCount };
   } finally {
-    db2.exec("DETACH DATABASE cm");
+    db.exec("DETACH DATABASE cm");
   }
 }
 
 // src/cli.ts
+init_open();
 var config = loadConfig();
 var embedder = new LocalEmbeddingProvider();
 function parseArgs(argv) {
@@ -1521,11 +1545,7 @@ function parseArgs(argv) {
   }
   return { positional, flags };
 }
-var db = () => {
-  const d = openDb(config.dbPath);
-  assertEmbeddingModel(d, embedder.model);
-  return d;
-};
+var open = () => openBackend(embedder.model, config);
 var VERSION = "0.1.0";
 var USAGE = `cmv \u2014 claude-mem-vec v${VERSION}
 
@@ -1555,7 +1575,7 @@ async function cmdPush(dirs, flags) {
   const scope = flags["scope"] === "project" ? "project" : "global";
   const project = scope === "project" ? String(flags["project"] ?? projectFromCwd(process.cwd())) : null;
   const tags = typeof flags["tags"] === "string" ? flags["tags"].split(",").map((s) => s.trim()).filter(Boolean) : void 0;
-  const d = db();
+  const backend = await open();
   const targets = dirs.flatMap((dir) => {
     const abs = resolve2(dir);
     if (!existsSync3(abs)) throw new Error(`no such directory: ${dir}`);
@@ -1566,23 +1586,26 @@ async function cmdPush(dirs, flags) {
   if (targets.length === 0) throw new Error("no SKILL.md found in the given paths");
   for (const dir of targets) {
     try {
-      const res = await pushSkill(d, embedder, readSkillDir(dir), {
+      const src = readSkillDir(dir);
+      const vector = (await embedder.embed([`${src.frontmatter.name}
+${src.frontmatter.description}`]))[0];
+      if (!vector) throw new Error(`embedding provider returned no vector for ${src.frontmatter.name}`);
+      const res = await backend.upsertSkill({
+        source: src,
+        vector,
+        embeddingModel: embedder.model,
         scope,
         project,
-        source: dir,
-        ...tags ? { tags } : {},
-        ...flags["force"] === true ? { force: true } : {}
+        tags: tags ?? src.frontmatter.tags,
+        origin: dir,
+        sourceType: "local",
+        force: flags["force"] === true
       });
       const shadow = res.shadowsGlobal ? "  [shadows a global skill]" : "";
       console.log(`${res.status.padEnd(9)} ${res.name} v${res.version}${shadow}`);
       if (res.status !== "unchanged") {
-        const src = readSkillDir(dir);
-        const vec = (await embedder.embed([`${res.name}
-${src.frontmatter.description}`]))[0];
-        if (vec) {
-          const dupes = await findDuplicates(new SqliteBackend(d), src, vec);
-          if (dupes.length > 0) console.error(formatDuplicateWarning(res.name, dupes));
-        }
+        const dupes = await findDuplicates(backend, src, vector);
+        if (dupes.length > 0) console.error(formatDuplicateWarning(res.name, dupes));
       }
     } catch (err) {
       if (err instanceof SkillBodyChangedError) {
@@ -1591,29 +1614,23 @@ ${src.frontmatter.description}`]))[0];
       } else throw err;
     }
   }
+  await backend.close();
 }
 async function cmdReindex() {
-  const d = openDb(config.dbPath);
-  const rows = d.prepare("SELECT id, name, description FROM skills ORDER BY id").all();
-  if (rows.length === 0) {
+  const backend = await open();
+  const skills = await backend.listSkills();
+  if (skills.length === 0) {
     console.log("registry is empty \u2014 nothing to reindex");
     return;
   }
-  console.log(`re-embedding ${rows.length} skills with ${embedder.model}`);
-  const vectors = await embedder.embed(rows.map((r) => `${r.name}
-${r.description}`));
-  transaction(d, () => {
-    const del = d.prepare("DELETE FROM skills_vec WHERE skill_id = ?");
-    const ins = d.prepare("INSERT INTO skills_vec(skill_id, embedding) VALUES (?,?)");
-    rows.forEach((r, i) => {
-      del.run(rowid(r.id));
-      ins.run(rowid(r.id), vectors[i]);
-    });
-    d.prepare("UPDATE skills SET embedding_model = ?").run(embedder.model);
-    d.prepare(`INSERT OR REPLACE INTO meta(k, v) VALUES ('embedding_model', ?)`).run(embedder.model);
-  });
-  console.log(`reindexed ${rows.length} skills`);
-  d.close();
+  console.log(`re-embedding ${skills.length} skills with ${embedder.model}`);
+  const vectors = await embedder.embed(skills.map((k) => `${k.name}
+${k.description}`));
+  for (const [i, skill] of skills.entries()) {
+    await backend.replaceVector(skill.id, vectors[i], embedder.model);
+  }
+  console.log(`reindexed ${skills.length} skills`);
+  await backend.close();
 }
 async function cmdDoctor() {
   const line = (ok, label, detail) => {
@@ -1626,7 +1643,7 @@ async function cmdDoctor() {
   line(null, "backend", config.mongoUri ? `mongodb (${config.mongoDbName})` : `sqlite (${config.dbPath})`);
   let backend = null;
   try {
-    backend = await openBackend(embedder.model, config);
+    backend = await open();
     const skills = await backend.listSkills();
     const enabled = skills.filter((s) => s.enabled).length;
     line(true, "database", `reachable \u2014 ${skills.length} skills (${enabled} enabled)`);
@@ -1664,8 +1681,12 @@ async function cmdDoctor() {
 }
 async function cmdImport(flags) {
   const src = typeof flags["from-claude-mem"] === "string" ? flags["from-claude-mem"] : join4(homedir2(), ".claude-mem", "claude-mem.db");
+  if (config.mongoUri) {
+    throw new Error("cmv import reads and writes the local SQLite database; unset CMV_MONGODB_URI to run it");
+  }
   console.log(`importing from ${src}`);
-  const stats = await importFromClaudeMem(db(), embedder, src, {
+  const localDb = openDb(config.dbPath);
+  const stats = await importFromClaudeMem(localDb, embedder, src, {
     onProgress: (done, total) => {
       if (done % 256 === 0 || done === total) console.log(`  ${done}/${total}`);
     }
@@ -1676,8 +1697,8 @@ async function cmdImport(flags) {
 }
 async function cmdWhy(prompt) {
   if (!prompt.trim()) throw new Error('usage: cmv skills why "<prompt>"');
-  const d = db();
-  const hints = await findHints(new SqliteBackend(d), embedder, prompt, {
+  const backend = await open();
+  const hints = await findHints(backend, embedder, prompt, {
     project: projectFromCwd(process.cwd())
   });
   console.log(`prompt: ${JSON.stringify(prompt)}
@@ -1691,14 +1712,16 @@ async function cmdWhy(prompt) {
       console.log(`    ${h.name.padEnd(20)} score=${h.score.toFixed(4)}`);
     }
   }
-  const v = (await embedder.embed([prompt]))[0] ?? null;
-  const all = searchSkills(d, prompt, v, { limit: 8 });
-  console.log("\n  nearest by vector distance (what the gate reads):");
-  for (const hit of all.slice(0, 6)) {
-    const s = getSkillById(d, hit.id);
-    const mark = (hit.distance ?? 1) <= config.hintMaxDistance ? "+" : "-";
-    console.log(`   ${mark} ${(s?.name ?? "?").padEnd(20)} distance=${hit.distance?.toFixed(4) ?? "n/a"}`);
+  const v = (await embedder.embed([prompt]))[0];
+  if (v) {
+    console.log("\n  nearest by vector distance (what the gate reads):");
+    for (const hit of await backend.vectorSkillRank(v, 6)) {
+      const skill = await backend.getSkillById(hit.id);
+      const mark = (hit.distance ?? 1) <= config.hintMaxDistance ? "+" : "-";
+      console.log(`   ${mark} ${(skill?.name ?? "?").padEnd(20)} distance=${hit.distance?.toFixed(4) ?? "n/a"}`);
+    }
   }
+  await backend.close();
 }
 async function main() {
   const { positional, flags } = parseArgs(process.argv.slice(2));
@@ -1727,103 +1750,120 @@ async function main() {
     case "why":
       return cmdWhy(rest.join(" "));
     case "list": {
-      const rows = listSkills(db(), {
+      const backend = await open();
+      const rows = await backend.listSkills({
         ...typeof flags["scope"] === "string" ? { scope: flags["scope"] } : {},
         ...typeof flags["project"] === "string" ? { project: flags["project"] } : {}
       });
       if (rows.length === 0) {
         console.log("registry is empty");
+        await backend.close();
         return;
       }
-      for (const s of rows) {
-        const where = s.scope === "project" ? `project:${s.project}` : "global";
-        const flag = s.enabled ? "" : " (disabled)";
-        const trust = s.sourceType === "local" ? "" : ` [${s.sourceType}]`;
-        console.log(`${s.name.padEnd(20)} v${String(s.version).padEnd(3)} ${where.padEnd(16)}${trust}${flag}  ${s.description.slice(0, 60)}`);
+      for (const skill of rows) {
+        const where = skill.scope === "project" ? `project:${skill.project}` : "global";
+        const off = skill.enabled ? "" : " (disabled)";
+        const trust = skill.sourceType === "local" ? "" : ` [${skill.sourceType}]`;
+        console.log(
+          `${skill.name.padEnd(20)} v${String(skill.version).padEnd(3)} ${where.padEnd(16)}${trust}${off}  ${skill.description.slice(0, 60)}`
+        );
       }
+      await backend.close();
       return;
     }
     case "show": {
-      const s = getSkill(db(), rest[0] ?? "", projectFromCwd(process.cwd()));
-      if (!s) {
+      const backend = await open();
+      const skill = await backend.getSkill(rest[0] ?? "", projectFromCwd(process.cwd()));
+      if (!skill) {
         console.error(`no skill named ${rest[0]}`);
         process.exitCode = 1;
+        await backend.close();
         return;
       }
-      console.log(`${s.name}  v${s.version}  ${s.scope}${s.project ? `:${s.project}` : ""}  [${s.sourceType}]`);
-      console.log(`tags: ${s.tags.join(", ") || "\u2014"}
-checksum: ${s.checksum.slice(0, 16)}
+      console.log(`${skill.name}  v${skill.version}  ${skill.scope}${skill.project ? `:${skill.project}` : ""}  [${skill.sourceType}]`);
+      console.log(`tags: ${skill.tags.join(", ") || "\u2014"}
+checksum: ${skill.checksum.slice(0, 16)}
 `);
-      console.log(s.body);
+      console.log(skill.body);
+      await backend.close();
       return;
     }
     case "search": {
       const q = rest.join(" ").trim();
       if (!q) throw new Error("usage: cmv skills search <query>");
-      const d = db();
-      const v = (await embedder.embed([q]))[0] ?? null;
-      const hits = searchSkills(d, q, v, { limit: 10 });
+      const backend = await open();
+      const hits = await backend.lexicalSkillRank(q, 10);
       if (hits.length === 0) {
         console.log("no matching skills");
+        await backend.close();
         return;
       }
       for (const hit of hits) {
-        const s = getSkillById(d, hit.id);
-        console.log(`${(s?.name ?? "?").padEnd(20)} score=${hit.score.toFixed(4)}  ${s?.description.slice(0, 60) ?? ""}`);
+        const skill = await backend.getSkillById(hit.id);
+        console.log(`${(skill?.name ?? "?").padEnd(20)} score=${hit.score.toFixed(4)}  ${skill?.description.slice(0, 60) ?? ""}`);
       }
+      await backend.close();
       return;
     }
     case "pull": {
-      const d = db();
+      const backend = await open();
       const name = rest[0] ?? "";
-      const s = getSkill(d, name, projectFromCwd(process.cwd()));
-      if (!s) {
+      const skill = await backend.getSkill(name, projectFromCwd(process.cwd()));
+      if (!skill) {
         console.error(`no skill named ${name}`);
         process.exitCode = 1;
+        await backend.close();
         return;
       }
-      const dest = rest[1] ?? join4(process.cwd(), ".claude", "skills", s.name);
-      for (const f of materializeSkill(d, s.id, dest)) console.log(`wrote ${f}`);
+      const dest = rest[1] ?? join4(process.cwd(), ".claude", "skills", skill.name);
+      for (const f of await materializeSkill(backend, skill.id, dest)) console.log(`wrote ${f}`);
+      await backend.close();
       return;
     }
     case "rm": {
-      const d = db();
-      const s = getSkill(d, rest[0] ?? "");
-      if (!s) {
+      const backend = await open();
+      const skill = await backend.getSkill(rest[0] ?? "");
+      if (!skill) {
         console.error(`no skill named ${rest[0]}`);
         process.exitCode = 1;
+        await backend.close();
         return;
       }
-      removeSkill(d, s.id);
-      console.log(`removed ${s.name}`);
+      await backend.removeSkill(skill.id);
+      console.log(`removed ${skill.name}`);
+      await backend.close();
       return;
     }
     case "enable":
     case "disable": {
-      const d = db();
-      const s = getSkill(d, rest[0] ?? "");
-      if (!s) {
+      const backend = await open();
+      const skill = await backend.getSkill(rest[0] ?? "");
+      if (!skill) {
         console.error(`no skill named ${rest[0]}`);
         process.exitCode = 1;
+        await backend.close();
         return;
       }
-      setEnabled(d, s.id, sub === "enable");
-      console.log(`${sub}d ${s.name}`);
+      await backend.setEnabled(skill.id, sub === "enable");
+      console.log(`${sub}d ${skill.name}`);
+      await backend.close();
       return;
     }
     case "diff": {
       const [name, dir] = rest;
       if (!name || !dir) throw new Error("usage: cmv skills diff <name> <dir>");
-      const d = db();
-      const stored = getSkill(d, name, projectFromCwd(process.cwd()));
+      const backend = await open();
+      const stored = await backend.getSkill(name, projectFromCwd(process.cwd()));
       if (!stored) {
         console.error(`no skill named ${name}`);
         process.exitCode = 1;
+        await backend.close();
         return;
       }
       const incoming = readSkillDir(resolve2(dir));
       const lines = diffLines(stored.body, incoming.body);
       const { added, removed } = summarize(lines);
+      await backend.close();
       if (added === 0 && removed === 0) {
         console.log(`${name}: no changes`);
         return;
@@ -1835,35 +1875,35 @@ checksum: ${s.checksum.slice(0, 16)}
       return;
     }
     case "dupes": {
-      const d = db();
-      const backend = new SqliteBackend(d);
+      const backend = await open();
       const skills = await backend.listSkills();
       let found = 0;
-      for (const s of skills) {
-        const files = await backend.skillFiles(s.id);
+      for (const skill of skills) {
+        const files = await backend.skillFiles(skill.id);
         const src = {
-          frontmatter: { name: s.name, description: s.description, tags: s.tags },
-          body: s.body,
+          frontmatter: { name: skill.name, description: skill.description, tags: skill.tags },
+          body: skill.body,
           files: files.map((f) => ({ path: f.path, content: f.content, encoding: f.encoding }))
         };
-        const vec = (await embedder.embed([`${s.name}
-${s.description}`]))[0];
+        const vec = (await embedder.embed([`${skill.name}
+${skill.description}`]))[0];
         if (!vec) continue;
-        const dupes = await findDuplicates(backend, src, vec);
-        const forward = dupes.filter((w) => w.existing > s.name);
+        const forward = (await findDuplicates(backend, src, vec)).filter((w) => w.existing > skill.name);
         if (forward.length > 0) {
-          console.log(formatDuplicateWarning(s.name, forward));
+          console.log(formatDuplicateWarning(skill.name, forward));
           found += forward.length;
         }
       }
       console.log(found === 0 ? "no duplicates found" : `${found} duplicate pair(s)`);
+      await backend.close();
       return;
     }
     case "stats": {
-      const rows = db().prepare("SELECT name, fetched_count, last_fetched_at FROM skills ORDER BY fetched_count DESC").all();
-      for (const r of rows) {
-        console.log(`${r.name.padEnd(20)} ${String(r.fetched_count).padStart(5)}  ${r.last_fetched_at ?? "never"}`);
+      const backend = await open();
+      for (const r of await backend.skillStats()) {
+        console.log(`${r.name.padEnd(20)} ${String(r.fetched).padStart(5)}  ${r.lastFetchedAt ?? "never"}`);
       }
+      await backend.close();
       return;
     }
     default:

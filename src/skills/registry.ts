@@ -1,10 +1,7 @@
 import { createHash } from 'node:crypto';
-import { mkdirSync, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
 import type { Db } from '../db/open.ts';
 import { rowid, transaction } from '../db/open.ts';
 import type { EmbeddingProvider } from '../embed/index.ts';
-import { resolveWithin } from '../safety/paths.ts';
 import { LIMITS } from './limits.ts';
 import type { SkillSource } from './read.ts';
 
@@ -233,34 +230,4 @@ export function recordFetch(db: Db, id: number): void {
   db.prepare(
     'UPDATE skills SET fetched_count = fetched_count + 1, last_fetched_at = ? WHERE id = ?',
   ).run(new Date().toISOString(), id);
-}
-
-/**
- * Write a stored skill to disk for the native Skill tool.
- *
- * S3: paths are re-validated here even though push validated them. The database
- * is not a trust boundary — a shared registry, a restored backup, or a direct
- * INSERT can all introduce rows this process never checked.
- */
-export function materializeSkill(db: Db, id: number, destDir: string): string[] {
-  const skill = getSkillById(db, id);
-  if (!skill) throw new Error(`No skill with id ${id}`);
-
-  const written: string[] = [];
-  const skillMd = resolveWithin(destDir, 'SKILL.md');
-  mkdirSync(dirname(skillMd), { recursive: true });
-  writeFileSync(skillMd, skill.body, 'utf8');
-  written.push(skillMd);
-
-  const files = db
-    .prepare('SELECT path, content, encoding FROM skill_files WHERE skill_id = ? ORDER BY path')
-    .all(id) as Array<{ path: string; content: Uint8Array; encoding: string }>;
-
-  for (const f of files) {
-    const target = resolveWithin(destDir, f.path);
-    mkdirSync(dirname(target), { recursive: true });
-    writeFileSync(target, Buffer.from(f.content));
-    written.push(target);
-  }
-  return written;
 }

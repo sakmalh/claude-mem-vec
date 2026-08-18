@@ -6,9 +6,11 @@ import { tempDb } from '../helpers/db.ts';
 import { FakeEmbeddingProvider } from '../helpers/fake-embed.ts';
 import { readSkillDir } from '../../src/skills/read.ts';
 import {
-  pushSkill, getSkill, listSkills, removeSkill, materializeSkill,
+  pushSkill, getSkill, listSkills, removeSkill,
   SkillBodyChangedError, setEnabled,
 } from '../../src/skills/registry.ts';
+import { materializeSkill } from '../../src/skills/materialize.ts';
+import { SqliteBackend } from '../../src/storage/sqlite-backend.ts';
 import { searchSkills } from '../../src/search/hybrid.ts';
 import { UnsafePathError } from '../../src/safety/paths.ts';
 
@@ -100,7 +102,7 @@ test('materialize refuses a traversal path injected straight into the DB', async
     ).run(id, '../../pwned.txt', Buffer.from('owned'), 'utf8', 5);
 
     const dest = join(t.dir, 'out', 'epsilon');
-    assert.throws(() => materializeSkill(t.db, id, dest), UnsafePathError);
+    await assert.rejects(() => materializeSkill(new SqliteBackend(t.db), id, dest), UnsafePathError);
     assert.ok(!existsSync(join(t.dir, 'pwned.txt')), 'file escaped the destination');
   } finally { t.close(); }
 });
@@ -115,7 +117,7 @@ test('materialize writes SKILL.md and supporting files under the destination', a
 
     const { id } = await pushSkill(t.db, embedder, readSkillDir(dir), {});
     const dest = join(t.dir, 'out', 'zeta');
-    const written = materializeSkill(t.db, id, dest);
+    const written = await materializeSkill(new SqliteBackend(t.db), id, dest);
 
     assert.equal(written.length, 3);
     assert.ok(existsSync(join(dest, 'SKILL.md')));

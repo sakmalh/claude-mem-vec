@@ -1,5 +1,5 @@
 import type { Db } from '../db/open.ts';
-import { assertEmbeddingModel, openDb } from '../db/open.ts';
+import { assertEmbeddingModel, openDb, rowid, transaction } from '../db/open.ts';
 import { toFtsQuery } from '../safety/fts.ts';
 import { searchSkills } from '../search/hybrid.ts';
 import {
@@ -7,7 +7,7 @@ import {
   type SkillRow,
 } from '../skills/registry.ts';
 import type {
-  ListFilter, ScoredId, SkillId, StorageBackend, StoredFile,
+  ListFilter, ScoredId, SkillId, SkillStat, StorageBackend, StoredFile,
   UpsertSkillInput, UpsertSkillResult,
 } from './backend.ts';
 
@@ -121,6 +121,30 @@ export class SqliteBackend implements StorageBackend {
       score: h.score,
       distance: h.distance,
     }));
+  }
+
+  async skillStats(): Promise<SkillStat[]> {
+    const rows = this.db
+      .prepare('SELECT name, fetched_count, last_fetched_at FROM skills ORDER BY fetched_count DESC, name')
+      .all() as Array<{ name: string; fetched_count: number; last_fetched_at: string | null }>;
+    return rows.map((r) => ({
+      name: r.name,
+      fetched: Number(r.fetched_count),
+      lastFetchedAt: r.last_fetched_at,
+    }));
+  }
+
+  async replaceVector(id: SkillId, vector: Float32Array, embeddingModel: string): Promise<void> {
+    const n = asNumber(id);
+    transaction(this.db, () => {
+      // vec0 has no upsert, and no foreign key to cascade the old row away.
+      this.db.prepare('DELETE FROM skills_vec WHERE skill_id = ?').run(rowid(n));
+      this.db.prepare('INSERT INTO skills_vec(skill_id, embedding) VALUES (?,?)').run(rowid(n), vector);
+      this.db.prepare('UPDATE skills SET embedding_model = ? WHERE id = ?').run(embeddingModel, n);
+      this.db
+        .prepare(`INSERT OR REPLACE INTO meta(k, v) VALUES ('embedding_model', ?)`)
+        .run(embeddingModel);
+    });
   }
 
   /** vec0 writes inside the same transaction as the row, so there is nothing to wait for. */

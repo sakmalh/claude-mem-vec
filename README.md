@@ -232,8 +232,18 @@ warning: slides is nearly identical to "slides-v2" (distance 0.004)
 
 ## Storage backends
 
-SQLite by default, no setup. Set `CMV_MONGODB_URI` to put the registry in MongoDB
-instead and share it across machines or a team.
+SQLite by default, no setup. Set `CMV_MONGODB_URI` and every command — push, list,
+why, pull, dupes, stats — reads and writes MongoDB instead:
+
+```bash
+export CMV_MONGODB_URI='mongodb+srv://…'
+cmv skills push ./my-skills     # lands in MongoDB
+cmv doctor                      # confirms: backend mongodb, vector index native
+```
+
+Two people pointing at the same cluster share one registry. `cmv import` is the
+exception and stays local — it is SQLite-to-SQLite maintenance, and says so rather
+than writing to the wrong store.
 
 | | SQLite (default) | MongoDB |
 |---|---|---|
