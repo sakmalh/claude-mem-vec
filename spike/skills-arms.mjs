@@ -11,7 +11,15 @@ import { parseFrontmatter } from '../src/skills/frontmatter.ts';
 import { toFtsQuery } from '../src/safety/fts.ts';
 import { DatabaseSync } from 'node:sqlite';
 
-const DIR = '/home/akmal/.claude/plugins/cache/thedotmack/claude-mem/13.13.1/skills';
+import { homedir } from 'node:os';
+
+/**
+ * Any directory of skill directories works. Defaults to claude-mem's bundled
+ * skills when installed, since that is a convenient real-world set; override with
+ * CMV_SKILLS_DIR to point at your own.
+ */
+const DIR = process.env.CMV_SKILLS_DIR
+  ?? join(homedir(), '.claude/plugins/cache/thedotmack/claude-mem/13.13.1/skills');
 const skills = readdirSync(DIR).map((n) => {
   const fm = parseFrontmatter(readFileSync(join(DIR, n, 'SKILL.md'), 'utf8'));
   return { name: fm.name, description: fm.description, text: `${fm.name}\n${fm.description}` };

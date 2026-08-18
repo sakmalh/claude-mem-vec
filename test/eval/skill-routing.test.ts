@@ -1,6 +1,7 @@
 import { test, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { readdirSync, existsSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { SqliteBackend } from '../../src/storage/sqlite-backend.ts';
 import { tempDb, type TempDb } from '../helpers/db.ts';
@@ -9,7 +10,11 @@ import { readSkillDir } from '../../src/skills/read.ts';
 import { pushSkill } from '../../src/skills/registry.ts';
 import { findHints } from '../../src/skills/hints.ts';
 
-const SKILLS_DIR = '/home/akmal/.claude/plugins/cache/thedotmack/claude-mem/13.13.1/skills';
+// Any directory of skill directories works. Defaults to claude-mem's bundled set
+// when present; override with CMV_SKILLS_DIR. The test skips when neither exists.
+const SKILLS_DIR =
+  process.env['CMV_SKILLS_DIR'] ??
+  join(homedir(), '.claude/plugins/cache/thedotmack/claude-mem/13.13.1/skills');
 const embedder = new LocalEmbeddingProvider();
 let t: TempDb;
 

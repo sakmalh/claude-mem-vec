@@ -271,9 +271,16 @@ boundary. Full model in [`docs/security.md`](docs/security.md); the short versio
 - **Secrets are redacted** before anything is stored — API keys, JWTs, PEM blocks,
   credential URLs — and `.env` / `*.pem` / credential files are skipped entirely.
 
-62 of the tests are security regression tests. Each was checked against an unfixed
+- **The hint block's fence cannot be forged.** A description containing a literal
+  `</available-skills>` would otherwise end the untrusted-data frame early.
+
+63 of the tests are security regression tests. Each was checked against an unfixed
 implementation first: a naive `path.includes('..')` guard misses 6 of the 8 hostile
 paths in the traversal suite, so those assertions mean something.
+
+`npm audit` reports 4 high advisories, all transitive through the embedding runtime
+and none reachable in this project's usage. [`SECURITY.md`](SECURITY.md) shows the
+assessment and how to re-verify it yourself.
 
 ## Testing
 
@@ -317,6 +324,7 @@ Reproduce with `cmv import --from-claude-mem` then `npm run eval`.
 | [`docs/security.md`](docs/security.md) | Threat model and findings S1–S8 |
 | [`docs/retrieval-evaluation.md`](docs/retrieval-evaluation.md) | The Part B evaluation and its verdict |
 | [`docs/phase0-spikes.md`](docs/phase0-spikes.md) | Early spikes, and two SQLite traps worth knowing |
+| [`SECURITY.md`](SECURITY.md) | Reporting, and the dependency-advisory assessment |
 
 ## License
 

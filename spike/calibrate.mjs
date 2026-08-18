@@ -6,7 +6,15 @@ import { readSkillDir } from '../src/skills/read.ts';
 import { pushSkill } from '../src/skills/registry.ts';
 import { searchSkills } from '../src/search/hybrid.ts';
 
-const DIR = '/home/akmal/.claude/plugins/cache/thedotmack/claude-mem/13.13.1/skills';
+import { homedir } from 'node:os';
+
+/**
+ * Any directory of skill directories works. Defaults to claude-mem's bundled
+ * skills when installed, since that is a convenient real-world set; override with
+ * CMV_SKILLS_DIR to point at your own.
+ */
+const DIR = process.env.CMV_SKILLS_DIR
+  ?? join(homedir(), '.claude/plugins/cache/thedotmack/claude-mem/13.13.1/skills');
 const embedder = new LocalEmbeddingProvider();
 const t = tempDb();
 for (const n of readdirSync(DIR)) await pushSkill(t.db, embedder, readSkillDir(join(DIR, n)), {});
