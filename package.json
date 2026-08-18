@@ -1,0 +1,24 @@
+{
+  "name": "claude-mem-vec",
+  "version": "0.1.0",
+  "description": "Local single-file vector memory and a semantic skills registry for Claude Code",
+  "type": "module",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "bin": {
+    "cmv": "./dist/cli.js"
+  },
+  "scripts": {
+    "test": "node --test 'test/unit/*.test.ts' 'test/integration/*.test.ts' 'test/security/*.test.ts'",
+    "test:security": "node --test 'test/security/*.test.ts'",
+    "eval": "node --test 'test/eval/*.test.ts'"
+  },
+  "dependencies": {
+    "@huggingface/transformers": "^4.2.0",
+    "@modelcontextprotocol/sdk": "^1.30.0",
+    "sqlite-vec": "0.1.9",
+    "zod": "^4.4.3"
+  },
+  "license": "MIT"
+}

@@ -1,0 +1,80 @@
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { writeFileSync, mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { loadConfig } from '../config.ts';
+import { openDb, assertEmbeddingModel } from '../db/open.ts';
+import { LocalEmbeddingProvider } from '../embed/local.ts';
+import { findHints, renderHintBlock } from '../skills/hints.ts';
+import { ensureToken, originIsSafe, tokenMatches } from './token.ts';
+
+const MAX_BODY_BYTES = 256 * 1024; // S8
+
+const config = loadConfig();
+const token = ensureToken(config.dataDir);
+const embedder = new LocalEmbeddingProvider();
+const db = openDb(config.dbPath);
+assertEmbeddingModel(db, embedder.model);
+
+async function readBody(req: IncomingMessage): Promise<unknown> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += (chunk as Buffer).length;
+    if (size > MAX_BODY_BYTES) throw new Error('body too large');
+    chunks.push(chunk as Buffer);
+  }
+  return chunks.length === 0 ? {} : JSON.parse(Buffer.concat(chunks).toString('utf8'));
+}
+
+const send = (res: ServerResponse, status: number, body: unknown): void => {
+  const payload = JSON.stringify(body);
+  res.writeHead(status, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) });
+  res.end(payload);
+};
+
+const server = createServer((req, res) => {
+  void (async () => {
+    try {
+      if (!originIsSafe(req.headers)) return send(res, 403, { error: 'forbidden origin' });
+      if (!tokenMatches(token, req.headers['x-cmv-token'] as string | undefined)) {
+        return send(res, 401, { error: 'unauthorized' });
+      }
+      if (req.method !== 'POST') return send(res, 405, { error: 'method not allowed' });
+
+      switch (req.url) {
+        case '/health':
+          return send(res, 200, { ok: true, model: embedder.model });
+
+        case '/hints': {
+          const body = (await readBody(req)) as { prompt?: unknown; project?: unknown };
+          const prompt = typeof body.prompt === 'string' ? body.prompt : '';
+          if (prompt.trim().length < 8) return send(res, 200, { block: '', hints: [] });
+
+          const hints = await findHints(db, embedder, prompt, {
+            project: typeof body.project === 'string' ? body.project : undefined,
+            maxDistance: config.hintMaxDistance,
+            limit: config.hintLimit,
+          });
+          return send(res, 200, { block: renderHintBlock(hints), hints });
+        }
+
+        default:
+          return send(res, 404, { error: 'not found' });
+      }
+    } catch (err) {
+      send(res, 500, { error: err instanceof Error ? err.message : String(err) });
+    }
+  })();
+});
+
+server.listen(config.workerPort, config.workerHost, () => {
+  mkdirSync(config.dataDir, { recursive: true, mode: 0o700 });
+  writeFileSync(join(config.dataDir, 'worker.pid'), String(process.pid), { mode: 0o600 });
+  // Warm the model now so the first hook that arrives is not the one paying 2.3 s.
+  void embedder.warmup();
+  process.stderr.write(`claude-mem-vec worker on ${config.workerHost}:${config.workerPort}\n`);
+});
+
+for (const sig of ['SIGTERM', 'SIGINT'] as const) {
+  process.on(sig, () => { server.close(); db.close(); process.exit(0); });
+}

@@ -1,0 +1,206 @@
+#!/usr/bin/env node
+import { readdirSync, existsSync, statSync } from 'node:fs';
+import { basename, join, resolve } from 'node:path';
+import { loadConfig, projectFromCwd } from './config.ts';
+import { openDb, assertEmbeddingModel } from './db/open.ts';
+import { LocalEmbeddingProvider } from './embed/local.ts';
+import { readSkillDir } from './skills/read.ts';
+import {
+  pushSkill, getSkill, getSkillById, listSkills, removeSkill, materializeSkill,
+  setEnabled, SkillBodyChangedError, type Scope,
+} from './skills/registry.ts';
+import { findHints } from './skills/hints.ts';
+import { searchSkills } from './search/hybrid.ts';
+
+const config = loadConfig();
+const embedder = new LocalEmbeddingProvider();
+
+interface Flags { [k: string]: string | boolean }
+
+function parseArgs(argv: readonly string[]): { positional: string[]; flags: Flags } {
+  const positional: string[] = [];
+  const flags: Flags = {};
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i]!;
+    if (!a.startsWith('--')) { positional.push(a); continue; }
+    const eq = a.indexOf('=');
+    if (eq !== -1) flags[a.slice(2, eq)] = a.slice(eq + 1);
+    else if (argv[i + 1] && !argv[i + 1]!.startsWith('--')) flags[a.slice(2)] = argv[++i]!;
+    else flags[a.slice(2)] = true;
+  }
+  return { positional, flags };
+}
+
+const db = () => {
+  const d = openDb(config.dbPath);
+  assertEmbeddingModel(d, embedder.model);
+  return d;
+};
+
+const USAGE = `cmv — claude-mem-vec
+
+  skills push <dir...>     Add or update skills (--scope project --project X --tags a,b --force)
+  skills list              List registered skills (--scope --project)
+  skills show <name>       Show one skill
+  skills search <query>    Search the registry
+  skills why <prompt>      Explain which skills would be hinted, and why
+  skills pull <name> [dir] Write a skill to .claude/skills/<name>/
+  skills rm <name>
+  skills enable|disable <name>
+  skills stats             Fetch counts per skill
+`;
+
+async function cmdPush(dirs: string[], flags: Flags): Promise<void> {
+  if (dirs.length === 0) throw new Error('usage: cmv skills push <dir...>');
+  const scope: Scope = flags['scope'] === 'project' ? 'project' : 'global';
+  const project = scope === 'project'
+    ? String(flags['project'] ?? projectFromCwd(process.cwd()))
+    : null;
+  const tags = typeof flags['tags'] === 'string'
+    ? flags['tags'].split(',').map((s) => s.trim()).filter(Boolean)
+    : undefined;
+
+  const d = db();
+  // A directory of skill directories is the common case (a plugin's skills/ folder).
+  const targets = dirs.flatMap((dir) => {
+    const abs = resolve(dir);
+    if (existsSync(join(abs, 'SKILL.md'))) return [abs];
+    return readdirSync(abs)
+      .map((n) => join(abs, n))
+      .filter((p) => statSync(p).isDirectory() && existsSync(join(p, 'SKILL.md')));
+  });
+  if (targets.length === 0) throw new Error('no SKILL.md found in the given paths');
+
+  for (const dir of targets) {
+    try {
+      const res = await pushSkill(d, embedder, readSkillDir(dir), {
+        scope, project, tags, source: dir,
+        ...(flags['force'] === true ? { force: true } : {}),
+      });
+      const shadow = res.shadowsGlobal ? '  [shadows a global skill]' : '';
+      console.log(`${res.status.padEnd(9)} ${res.name} v${res.version}${shadow}`);
+    } catch (err) {
+      if (err instanceof SkillBodyChangedError) {
+        console.error(`refused   ${basename(dir)}: ${err.message}`);
+        process.exitCode = 1;
+      } else throw err;
+    }
+  }
+}
+
+async function cmdWhy(prompt: string): Promise<void> {
+  const d = db();
+  const hints = await findHints(d, embedder, prompt, { project: projectFromCwd(process.cwd()) });
+  console.log(`prompt: ${JSON.stringify(prompt)}\n`);
+  if (hints.length === 0) {
+    console.log('  no skills pass the relevance gate — nothing would be injected');
+  } else {
+    for (const h of hints) {
+      console.log(`  ${h.name.padEnd(20)} distance=${h.distance?.toFixed(4) ?? '  n/a '}  score=${h.score.toFixed(4)}`);
+    }
+  }
+  // The rejected tail is what makes the threshold tunable, so show it.
+  const [v] = await embedder.embed([prompt]);
+  const all = searchSkills(d, prompt, v ?? null, { limit: 8 });
+  console.log(`\n  gate: distance <= ${config.hintMaxDistance}`);
+  console.log('  nearest overall:');
+  for (const hit of all.slice(0, 6)) {
+    const s = getSkillById(d, hit.id);
+    const mark = (hit.distance ?? 1) <= config.hintMaxDistance ? '+' : '-';
+    console.log(`   ${mark} ${(s?.name ?? '?').padEnd(20)} distance=${hit.distance?.toFixed(4) ?? 'n/a'}`);
+  }
+}
+
+async function main(): Promise<void> {
+  const { positional, flags } = parseArgs(process.argv.slice(2));
+  const [group, sub, ...rest] = positional;
+
+  if (group !== 'skills' || sub === undefined) { console.log(USAGE); return; }
+
+  switch (sub) {
+    case 'push': return cmdPush(rest, flags);
+    case 'why': return cmdWhy(rest.join(' '));
+
+    case 'list': {
+      const rows = listSkills(db(), {
+        ...(typeof flags['scope'] === 'string' ? { scope: flags['scope'] as Scope } : {}),
+        ...(typeof flags['project'] === 'string' ? { project: flags['project'] } : {}),
+      });
+      if (rows.length === 0) { console.log('registry is empty'); return; }
+      for (const s of rows) {
+        const where = s.scope === 'project' ? `project:${s.project}` : 'global';
+        const flag = s.enabled ? '' : ' (disabled)';
+        const trust = s.sourceType === 'local' ? '' : ` [${s.sourceType}]`;
+        console.log(`${s.name.padEnd(20)} v${String(s.version).padEnd(3)} ${where.padEnd(16)}${trust}${flag}  ${s.description.slice(0, 60)}`);
+      }
+      return;
+    }
+
+    case 'show': {
+      const s = getSkill(db(), rest[0] ?? '', projectFromCwd(process.cwd()));
+      if (!s) { console.error(`no skill named ${rest[0]}`); process.exitCode = 1; return; }
+      console.log(`${s.name}  v${s.version}  ${s.scope}${s.project ? `:${s.project}` : ''}  [${s.sourceType}]`);
+      console.log(`tags: ${s.tags.join(', ') || '—'}\nchecksum: ${s.checksum.slice(0, 16)}\n`);
+      console.log(s.body);
+      return;
+    }
+
+    case 'search': {
+      const d = db();
+      const q = rest.join(' ');
+      const [v] = await embedder.embed([q]);
+      for (const hit of searchSkills(d, q, v ?? null, { limit: 10 })) {
+        const s = getSkillById(d, hit.id);
+        console.log(`${(s?.name ?? '?').padEnd(20)} score=${hit.score.toFixed(4)}  ${s?.description.slice(0, 60) ?? ''}`);
+      }
+      return;
+    }
+
+    case 'pull': {
+      const d = db();
+      const name = rest[0] ?? '';
+      const s = getSkill(d, name, projectFromCwd(process.cwd()));
+      if (!s) { console.error(`no skill named ${name}`); process.exitCode = 1; return; }
+      const dest = rest[1] ?? join(process.cwd(), '.claude', 'skills', s.name);
+      for (const f of materializeSkill(d, s.id, dest)) console.log(`wrote ${f}`);
+      return;
+    }
+
+    case 'rm': {
+      const d = db();
+      const s = getSkill(d, rest[0] ?? '');
+      if (!s) { console.error(`no skill named ${rest[0]}`); process.exitCode = 1; return; }
+      removeSkill(d, s.id);
+      console.log(`removed ${s.name}`);
+      return;
+    }
+
+    case 'enable':
+    case 'disable': {
+      const d = db();
+      const s = getSkill(d, rest[0] ?? '');
+      if (!s) { console.error(`no skill named ${rest[0]}`); process.exitCode = 1; return; }
+      setEnabled(d, s.id, sub === 'enable');
+      console.log(`${sub}d ${s.name}`);
+      return;
+    }
+
+    case 'stats': {
+      const rows = db()
+        .prepare('SELECT name, fetched_count, last_fetched_at FROM skills ORDER BY fetched_count DESC')
+        .all() as Array<{ name: string; fetched_count: number; last_fetched_at: string | null }>;
+      for (const r of rows) {
+        console.log(`${r.name.padEnd(20)} ${String(r.fetched_count).padStart(5)}  ${r.last_fetched_at ?? 'never'}`);
+      }
+      return;
+    }
+
+    default:
+      console.log(USAGE);
+  }
+}
+
+main().catch((err: unknown) => {
+  console.error(err instanceof Error ? err.message : String(err));
+  process.exit(1);
+});

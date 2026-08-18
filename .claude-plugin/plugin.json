@@ -1,0 +1,7 @@
+{
+  "name": "claude-mem-vec",
+  "version": "0.1.0",
+  "description": "Semantic skill registry and vector memory for Claude Code, in a single SQLite file",
+  "license": "MIT",
+  "keywords": ["claude-code", "plugin", "memory", "skills", "vector-search", "sqlite"]
+}
