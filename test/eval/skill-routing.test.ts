@@ -56,8 +56,10 @@ test('routes real prompts to the right skill', { skip: !existsSync(SKILLS_DIR) }
   console.log(`\n  top-1: ${top1}/${EXPECTED.length}   top-3: ${top3}/${EXPECTED.length}`);
   for (const m of misses) console.log(`  MISS  ${m}`);
 
-  assert.ok(top3 >= Math.ceil(EXPECTED.length * 0.7),
-    `top-3 recall ${top3}/${EXPECTED.length} below the 70% floor`);
+  // Floors, not exact numbers: retrieval quality should be allowed to vary a little
+  // without failing the build, but a real regression must break it.
+  assert.ok(top3 >= 9, `top-3 recall ${top3}/${EXPECTED.length} regressed (floor 9)`);
+  assert.ok(top1 >= 8, `top-1 accuracy ${top1}/${EXPECTED.length} regressed (floor 8)`);
 });
 
 test('stays quiet on prompts no skill covers', { skip: !existsSync(SKILLS_DIR) }, async () => {
@@ -67,5 +69,5 @@ test('stays quiet on prompts no skill covers', { skip: !existsSync(SKILLS_DIR) }
     if (hints.length > 0) noisy.push(`${JSON.stringify(prompt)} -> ${hints.map((h) => h.name).join(', ')}`);
   }
   for (const n of noisy) console.log(`  NOISE ${n}`);
-  assert.ok(noisy.length <= 1, `too many false-positive hints:\n${noisy.join('\n')}`);
+  assert.equal(noisy.length, 0, `false-positive hints:\n${noisy.join('\n')}`);
 });

@@ -23,12 +23,17 @@ $ cmv skills why "rename this variable to userId"
 
 ## Status
 
-Part A (skill registry) is working: storage, hybrid search, registry, CLI, MCP
-server, and the prompt hook. Part B (memory capture) is not built yet.
+Part A (skill registry) is working: storage, retrieval, registry, CLI, MCP server,
+and the prompt hook.
 
-Measured on the 19 bundled claude-mem skills: **top-1 8/10, top-3 9/10** on held-out
-prompts, with **zero false positives** on unrelated prompts. See
-`docs/threshold-calibration.md`.
+Measured on the 19 bundled claude-mem skills: **top-1 10/10, top-3 10/10** on
+held-out prompts, with **zero false positives** on unrelated prompts
+(`docs/arm-roles.md`).
+
+**Part B (memory capture) was evaluated and stopped.** Hybrid retrieval was measured
+against an FTS5 baseline on 1006 real observations and lost, 2/4 to 3/4, across six
+fusion strategies. The full evaluation — including a correction to the claim that
+motivated it — is in `docs/retrieval-evaluation.md`. claude-mem keeps the memory job.
 
 ## Install
 
@@ -45,12 +50,10 @@ node src/cli.ts skills push <dir>
 ```
 prompt ──► UserPromptSubmit hook ──► worker daemon (model kept warm)
                                           │
-                                     hybrid search
+                                    vec0 KNN  ── nearest distance > 0.78?
+                                          │        └─► stay silent
                                           │
-                             ┌────────────┴────────────┐
-                        vec0 KNN                    FTS5 BM25
-                             └────────────┬────────────┘
-                                   RRF fusion
+                                    FTS5 BM25 ── rank the candidates
                                           │
                               <available-skills> block
 ```
@@ -59,9 +62,11 @@ One SQLite file holds documents, the FTS5 index, and the vectors, so a write is 
 single transaction and retrieval is a single statement. There is no second store to
 drift out of sync, and nothing to install beyond `npm install`.
 
-**Hybrid, not vector-only.** Measured against a real 972-observation corpus, keyword
-search wins on identifier-heavy queries ("version mismatch between services") while
-vector search wins on paraphrase ("schema drift"). Reciprocal Rank Fusion keeps both.
+**The two arms do different jobs, and are not fused.** Measured separately, lexical
+BM25 ranks perfectly (10/10) but fires on every prompt, while the vector arm ranks
+worse (7/10) but is the only one that can say "nothing here matches". So the vector
+arm gates and the lexical arm ranks. Blending them with Reciprocal Rank Fusion was
+tried and scored 8/10 — worse than either arm at its own job (`docs/arm-roles.md`).
 
 ## Commands
 
