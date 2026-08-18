@@ -97,6 +97,14 @@ trust boundary. See `docs/security.md`. In brief:
 
 61 of the 85 tests are security regression tests.
 
+## Storage backends
+
+SQLite by default, no setup. Set `CMV_MONGODB_URI` to use MongoDB instead and get a
+registry shared across machines or a team. One test suite runs against both and is
+green on both — 27 parity assertions, including real `$vectorSearch`. Backend
+differences (Atlas Search's ~1 s indexing lag, similarity-vs-distance conversion,
+BSON float32 vectors) are documented in `docs/backends.md`.
+
 ## Configuration
 
 All optional — the defaults need no setup.
@@ -104,6 +112,7 @@ All optional — the defaults need no setup.
 | Variable | Default |
 |---|---|
 | `CMV_DATA_DIR` | `~/.claude-mem-vec` |
+| `CMV_MONGODB_URI` | unset (use SQLite) |
 | `CMV_WORKER_PORT` | `37711` (claude-mem holds 37700) |
 | `CMV_SKILL_HINT_THRESHOLD` | `0.78` max cosine distance |
 | `CMV_SKILL_HINT_LIMIT` | `3` |
@@ -112,6 +121,10 @@ All optional — the defaults need no setup.
 ## Tests
 
 ```
+npm run check     # typecheck + full suite
 npm test          # unit + integration + security (no model download)
 npm run eval      # retrieval quality, downloads the embedding model
+
+# add MongoDB parity coverage (see docs/backends.md for Atlas Local in Docker)
+CMV_TEST_MONGODB_URI='mongodb://...' npm test
 ```
