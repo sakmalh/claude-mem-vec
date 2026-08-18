@@ -1,9 +1,6 @@
-import type { Db } from '../db/open.ts';
 import type { EmbeddingProvider } from '../embed/index.ts';
 import { sanitizeForInjection } from '../safety/sanitize.ts';
-import { toFtsQuery } from '../safety/fts.ts';
-import { searchSkills } from '../search/hybrid.ts';
-import { getSkillById, type SkillRow } from './registry.ts';
+import type { ScoredId, StorageBackend } from '../storage/backend.ts';
 
 export interface HintOptions {
   readonly project?: string | undefined;
@@ -44,9 +41,12 @@ export const DEFAULT_HINT_LIMIT = 3;
  *
  * So the vector arm decides *whether* to say anything and the lexical arm decides
  * *what* to say: 10/10 with no false positives, where fusing them scored 8/10.
+ *
+ * Takes a StorageBackend rather than a database handle, so the same policy runs
+ * unchanged against SQLite or MongoDB.
  */
 export async function findHints(
-  db: Db,
+  backend: StorageBackend,
   embedder: EmbeddingProvider,
   prompt: string,
   opts: HintOptions = {},
@@ -66,16 +66,21 @@ export async function findHints(
   // failure; hinting on everything is the one that trains users to ignore hints.
   if (!vector) return [];
 
-  const nearest = db
-    .prepare('SELECT distance FROM skills_vec WHERE embedding MATCH ? AND k = 1')
-    .get(vector) as { distance: number } | undefined;
-  if (!nearest || Number(nearest.distance) > maxDistance) return [];
+  const nearest = await backend.nearestSkillDistance(vector);
+  if (nearest === null || nearest > maxDistance) return [];
+
+  // BM25 order, falling back to vector order when the prompt shares no vocabulary.
+  const lexical = await backend.lexicalSkillRank(prompt, limit * 4);
+  const candidates: ScoredId[] =
+    lexical.length > 0 ? lexical : await backend.vectorSkillRank(vector, limit * 4);
+
+  const globalNames = new Set((await backend.listSkills({ scope: 'global' })).map((s) => s.name));
 
   const seen = new Set<string>();
   const hints: Hint[] = [];
 
-  for (const c of rankCandidates(db, prompt, vector, limit * 4)) {
-    const skill: SkillRow | null = getSkillById(db, c.id);
+  for (const c of candidates) {
+    const skill = await backend.getSkillById(c.id);
     if (!skill || !skill.enabled) continue;
     if (seen.has(skill.name)) continue;
     if (skill.scope === 'project' && skill.project !== (opts.project ?? null)) continue;
@@ -85,46 +90,13 @@ export async function findHints(
       name: sanitizeForInjection(skill.name, 64),
       description: sanitizeForInjection(skill.description, 200),
       score: c.score,
-      distance: c.distance ?? Number(nearest.distance),
-      shadowsGlobal:
-        skill.scope === 'project' &&
-        db.prepare(`SELECT 1 FROM skills WHERE name=? AND scope='global'`).get(skill.name) !==
-          undefined,
+      distance: c.distance ?? nearest,
+      shadowsGlobal: skill.scope === 'project' && globalNames.has(skill.name),
       untrusted: skill.sourceType !== 'local',
     });
     if (hints.length >= limit) break;
   }
   return hints;
-}
-
-interface Candidate {
-  readonly id: number;
-  readonly score: number;
-  readonly distance: number | null;
-}
-
-/** BM25 order, falling back to vector order when the prompt shares no vocabulary. */
-function rankCandidates(db: Db, prompt: string, vector: Float32Array, limit: number): Candidate[] {
-  const ftsQuery = toFtsQuery(prompt);
-  if (ftsQuery.length > 0) {
-    const rows = db
-      .prepare(
-        `SELECT f.rowid AS id, f.rank AS rank FROM skills_fts f
-           JOIN skills s ON s.id = f.rowid
-          WHERE skills_fts MATCH ? AND s.enabled = 1
-          ORDER BY f.rank LIMIT ?`,
-      )
-      .all(ftsQuery, limit) as Array<{ id: number; rank: number }>;
-    // FTS5 rank is negative BM25, so a more negative value is a better match.
-    if (rows.length > 0) {
-      return rows.map((r) => ({ id: Number(r.id), score: -Number(r.rank), distance: null }));
-    }
-  }
-  return searchSkills(db, '', vector, { limit }).map((h) => ({
-    id: h.id,
-    score: h.score,
-    distance: h.distance,
-  }));
 }
 
 /**

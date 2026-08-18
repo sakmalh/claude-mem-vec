@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type { Db } from '../db/open.ts';
-import { rowid } from '../db/open.ts';
+import { rowid, transaction } from '../db/open.ts';
 import type { EmbeddingProvider } from '../embed/index.ts';
 import { resolveWithin } from '../safety/paths.ts';
 import { LIMITS } from './limits.ts';
@@ -58,10 +58,11 @@ export class SkillBodyChangedError extends Error {
 }
 
 /** Embedded text is name + description only — see the note in docs/decisions. */
-export const embeddingTextFor = (name: string, description: string): string =>
+const embeddingTextFor = (name: string, description: string): string =>
   `${name}\n${description}`;
 
-const checksumOf = (src: SkillSource): string => {
+/** The one definition; MongoBackend imports it so both stores agree on identity. */
+export const skillChecksum = (src: SkillSource): string => {
   const h = createHash('sha256').update(src.body);
   for (const f of src.files) h.update(f.path).update(f.content);
   return h.digest('hex');
@@ -81,7 +82,7 @@ export async function pushSkill(
 
   const { name, description } = src.frontmatter;
   const tags = opts.tags ?? src.frontmatter.tags;
-  const checksum = checksumOf(src);
+  const checksum = skillChecksum(src);
   const now = new Date().toISOString();
 
   const existing = db
@@ -111,8 +112,7 @@ export async function pushSkill(
   if (!vector) throw new Error(`Embedding provider returned no vector for skill "${name}"`);
   const version = existing ? Number(existing.version) + 1 : 1;
 
-  db.exec('BEGIN IMMEDIATE');
-  try {
+  const result = transaction(db, () => {
     let id: number;
     if (existing) {
       id = Number(existing.id);
@@ -156,18 +156,20 @@ export async function pushSkill(
     // be a BigInt: node:sqlite binds plain numbers as REAL and vec0 rejects those.
     db.prepare('DELETE FROM skills_vec WHERE skill_id = ?').run(rowid(id));
     db.prepare('INSERT INTO skills_vec(skill_id, embedding) VALUES (?,?)').run(rowid(id), vector);
+    return id;
+  });
 
-    db.exec('COMMIT');
+  const shadowsGlobal =
+    scope === 'project' &&
+    db.prepare(`SELECT 1 FROM skills WHERE name=? AND scope='global'`).get(name) !== undefined;
 
-    const shadowsGlobal =
-      scope === 'project' &&
-      db.prepare(`SELECT 1 FROM skills WHERE name=? AND scope='global'`).get(name) !== undefined;
-
-    return { id, name, version, status: existing ? 'updated' : 'created', shadowsGlobal };
-  } catch (err) {
-    db.exec('ROLLBACK');
-    throw err;
-  }
+  return {
+    id: result,
+    name,
+    version,
+    status: existing ? 'updated' : 'created',
+    shadowsGlobal,
+  };
 }
 
 const toRow = (r: Record<string, unknown>): SkillRow => ({
@@ -215,17 +217,12 @@ export function listSkills(db: Db, filter: { scope?: Scope; project?: string } =
 }
 
 export function removeSkill(db: Db, id: number): void {
-  db.exec('BEGIN IMMEDIATE');
-  try {
+  transaction(db, () => {
     // skill_files and skill_versions cascade; skills_vec cannot, because vec0
     // virtual tables take no part in foreign keys.
     db.prepare('DELETE FROM skills_vec WHERE skill_id = ?').run(rowid(id));
     db.prepare('DELETE FROM skills WHERE id = ?').run(id);
-    db.exec('COMMIT');
-  } catch (err) {
-    db.exec('ROLLBACK');
-    throw err;
-  }
+  });
 }
 
 export function setEnabled(db: Db, id: number, enabled: boolean): void {

@@ -13,6 +13,25 @@ export type Db = DatabaseSync;
  */
 export const rowid = (n: number | bigint): bigint => BigInt(n);
 
+/**
+ * Runs fn inside a write transaction, rolling back on any throw.
+ *
+ * IMMEDIATE, not deferred: a deferred BEGIN takes the write lock lazily at the
+ * first write, and SQLite returns SQLITE_BUSY there without honouring
+ * busy_timeout because upgrading read->write can deadlock.
+ */
+export function transaction<T>(db: Db, fn: () => T): T {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const result = fn();
+    db.exec('COMMIT');
+    return result;
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+}
+
 export interface OpenOptions {
   /** Skip file-permission tightening. Only for in-memory test databases. */
   readonly unsafePermissions?: boolean;
@@ -84,8 +103,7 @@ function migrate(db: Db): void {
   assertNotNewer(readVersion(db));
 
   if (readVersion(db) < SCHEMA_VERSION) {
-    db.exec('BEGIN IMMEDIATE');
-    try {
+    transaction(db, () => {
       const current = readVersion(db);
       assertNotNewer(current);
       for (let v = current; v < SCHEMA_VERSION; v++) db.exec(MIGRATIONS[v]!);
@@ -94,11 +112,7 @@ function migrate(db: Db): void {
           String(SCHEMA_VERSION),
         );
       }
-      db.exec('COMMIT');
-    } catch (err) {
-      db.exec('ROLLBACK');
-      throw err;
-    }
+    });
   }
 
   // Virtual tables live outside the migration transaction: they depend on the

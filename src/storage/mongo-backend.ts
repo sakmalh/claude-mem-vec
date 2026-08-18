@@ -1,8 +1,6 @@
-import { createHash } from 'node:crypto';
 import { Binary, MongoClient, ObjectId, type Collection, type Db as MongoDb } from 'mongodb';
 import { LIMITS } from '../skills/limits.ts';
-import { SkillBodyChangedError, type SkillRow } from '../skills/registry.ts';
-import type { SkillSource } from '../skills/read.ts';
+import { SkillBodyChangedError, skillChecksum, type SkillRow } from '../skills/registry.ts';
 import type {
   ListFilter, ScoredId, SkillId, StorageBackend, StoredFile,
   UpsertSkillInput, UpsertSkillResult,
@@ -32,12 +30,6 @@ interface SkillDoc {
   created_at: Date;
   updated_at: Date;
 }
-
-const checksumOf = (src: SkillSource): string => {
-  const h = createHash('sha256').update(src.body);
-  for (const f of src.files) h.update(f.path).update(f.content);
-  return h.digest('hex');
-};
 
 const toRow = (d: SkillDoc): SkillRow => ({
   id: d._id.toHexString() as unknown as number,
@@ -159,7 +151,7 @@ export class MongoBackend implements StorageBackend {
   async upsertSkill(input: UpsertSkillInput): Promise<UpsertSkillResult> {
     const { name, description } = input.source.frontmatter;
     const project = input.scope === 'project' ? input.project : null;
-    const checksum = checksumOf(input.source);
+    const checksum = skillChecksum(input.source);
     const now = new Date();
 
     const existing = await this.#skills.findOne({ name, scope: input.scope, project });
@@ -270,19 +262,8 @@ export class MongoBackend implements StorageBackend {
    * such window, and this keeps the two backends behaving the same way.
    */
   async setEnabled(id: SkillId, enabled: boolean): Promise<void> {
-    const _id = new ObjectId(String(id));
-    await this.#skills.updateOne({ _id }, { $set: { enabled } });
-    if (!this.#native) return;
-
-    const doc = await this.#skills.findOne({ _id });
-    if (!doc) return;
-    const target = String(id);
-    const deadline = Date.now() + 15_000;
-    while (Date.now() < deadline) {
-      const hits = await this.#nativeRank(doc.embedding.toFloat32Array(), 50);
-      if (hits.some((h) => String(h.id) === target) === enabled) return;
-      await new Promise((r) => setTimeout(r, 250));
-    }
+    await this.#skills.updateOne({ _id: new ObjectId(String(id)) }, { $set: { enabled } });
+    await this.#awaitIndexState(id, enabled, 15_000);
   }
 
   async recordFetch(id: SkillId): Promise<void> {
@@ -356,23 +337,30 @@ export class MongoBackend implements StorageBackend {
   }
 
   /**
-   * Waits for Atlas Search to index a just-written document.
+   * Polls until a document's presence in the vector index matches `present`.
    *
-   * Measured at roughly one second on Atlas Local. Brute-force scoring reads the
-   * collection directly and is already consistent, so it returns immediately.
+   * Atlas Search indexes asynchronously — roughly a second on Atlas Local — for
+   * inserts and updates alike. Brute-force scoring reads the collection directly
+   * and is already consistent, so it short-circuits.
    */
-  async waitForVectorConsistency(id: SkillId, timeoutMs = 15_000): Promise<boolean> {
+  async #awaitIndexState(id: SkillId, present: boolean, timeoutMs: number): Promise<boolean> {
     if (!this.#native) return true;
-    const deadline = Date.now() + timeoutMs;
     const target = String(id);
+    const doc = await this.#skills.findOne({ _id: new ObjectId(target) });
+    if (!doc) return !present;
+
+    const probe = doc.embedding.toFloat32Array();
+    const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
-      const doc = await this.#skills.findOne({ _id: new ObjectId(target) });
-      if (!doc) return false;
-      const hits = await this.#nativeRank(doc.embedding.toFloat32Array(), 20);
-      if (hits.some((h) => String(h.id) === target)) return true;
+      const hits = await this.#nativeRank(probe, 50);
+      if (hits.some((h) => String(h.id) === target) === present) return true;
       await new Promise((r) => setTimeout(r, 250));
     }
     return false;
+  }
+
+  async waitForVectorConsistency(id: SkillId, timeoutMs = 15_000): Promise<boolean> {
+    return this.#awaitIndexState(id, true, timeoutMs);
   }
 
   /** Plain mongod has no $vectorSearch, so vectors are scored in-process. */

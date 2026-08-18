@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { readdirSync, existsSync, statSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
+import { homedir } from 'node:os';
 import { loadConfig, projectFromCwd } from './config.ts';
 import { openDb, assertEmbeddingModel } from './db/open.ts';
 import { LocalEmbeddingProvider } from './embed/local.ts';
@@ -10,6 +11,8 @@ import {
   setEnabled, SkillBodyChangedError, type Scope,
 } from './skills/registry.ts';
 import { findHints } from './skills/hints.ts';
+import { importFromClaudeMem } from './db/import-claude-mem.ts';
+import { SqliteBackend } from './storage/sqlite-backend.ts';
 import { searchSkills } from './search/hybrid.ts';
 
 const config = loadConfig();
@@ -48,6 +51,11 @@ const USAGE = `cmv — claude-mem-vec
   skills rm <name>
   skills enable|disable <name>
   skills stats             Fetch counts per skill
+
+  import --from-claude-mem [path]
+                           Import observations from a claude-mem database.
+                           Reproduces the Part B retrieval evaluation; see
+                           docs/retrieval-evaluation.md.
 `;
 
 async function cmdPush(dirs: string[], flags: Flags): Promise<void> {
@@ -91,10 +99,30 @@ async function cmdPush(dirs: string[], flags: Flags): Promise<void> {
   }
 }
 
+async function cmdImport(flags: Flags): Promise<void> {
+  const src =
+    typeof flags['from-claude-mem'] === 'string'
+      ? flags['from-claude-mem']
+      : join(homedir(), '.claude-mem', 'claude-mem.db');
+
+  console.log(`importing from ${src}`);
+  const stats = await importFromClaudeMem(db(), embedder, src, {
+    onProgress: (done, total) => {
+      if (done % 256 === 0 || done === total) console.log(`  ${done}/${total}`);
+    },
+  });
+  console.log(
+    `imported ${stats.observations} observations across ${stats.sessions} sessions ` +
+      `(${stats.skipped} already present, ${stats.redacted} had secrets redacted)`,
+  );
+}
+
 async function cmdWhy(prompt: string): Promise<void> {
   if (!prompt.trim()) throw new Error('usage: cmv skills why "<prompt>"');
   const d = db();
-  const hints = await findHints(d, embedder, prompt, { project: projectFromCwd(process.cwd()) });
+  const hints = await findHints(new SqliteBackend(d), embedder, prompt, {
+    project: projectFromCwd(process.cwd()),
+  });
   console.log(`prompt: ${JSON.stringify(prompt)}\n`);
   if (hints.length === 0) {
     console.log('  no skills pass the relevance gate — nothing would be injected');
@@ -120,6 +148,7 @@ async function main(): Promise<void> {
   const [group, sub, ...rest] = positional;
 
   if (group === undefined) { console.log(USAGE); return; }
+  if (group === 'import') return cmdImport(flags);
   if (group !== 'skills' || sub === undefined) {
     console.error(`unknown command: ${[group, sub].filter(Boolean).join(' ')}\n`);
     console.error(USAGE);

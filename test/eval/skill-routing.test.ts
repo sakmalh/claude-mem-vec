@@ -2,6 +2,7 @@ import { test, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { readdirSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
+import { SqliteBackend } from '../../src/storage/sqlite-backend.ts';
 import { tempDb, type TempDb } from '../helpers/db.ts';
 import { LocalEmbeddingProvider } from '../../src/embed/local.ts';
 import { readSkillDir } from '../../src/skills/read.ts';
@@ -46,7 +47,7 @@ test('routes real prompts to the right skill', { skip: !existsSync(SKILLS_DIR) }
   const misses: string[] = [];
 
   for (const [prompt, expected] of EXPECTED) {
-    const hints = await findHints(t.db, embedder, prompt);
+    const hints = await findHints(new SqliteBackend(t.db), embedder, prompt);
     const names = hints.map((h) => h.name);
     if (names[0] === expected) top1++;
     if (names.includes(expected)) top3++;
@@ -65,7 +66,7 @@ test('routes real prompts to the right skill', { skip: !existsSync(SKILLS_DIR) }
 test('stays quiet on prompts no skill covers', { skip: !existsSync(SKILLS_DIR) }, async () => {
   const noisy: string[] = [];
   for (const prompt of NEGATIVES) {
-    const hints = await findHints(t.db, embedder, prompt);
+    const hints = await findHints(new SqliteBackend(t.db), embedder, prompt);
     if (hints.length > 0) noisy.push(`${JSON.stringify(prompt)} -> ${hints.map((h) => h.name).join(', ')}`);
   }
   for (const n of noisy) console.log(`  NOISE ${n}`);

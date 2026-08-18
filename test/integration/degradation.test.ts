@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { SqliteBackend } from '../../src/storage/sqlite-backend.ts';
 import { tempDb } from '../helpers/db.ts';
 import { FakeEmbeddingProvider, fakeVector } from '../helpers/fake-embed.ts';
 import { EMBEDDING_DIM, type EmbeddingProvider } from '../../src/embed/index.ts';
@@ -51,8 +52,8 @@ test('hints stay silent when the provider returns no vector', async () => {
       readSkillDir(makeSkill(t.dir, 'alpha', 'Does alpha things.')), {});
     // No vector means no way to tell "irrelevant" from "no shared words", so the
     // gate must fail closed rather than hint on everything.
-    assert.deepEqual(await findHints(t.db, new EmptyProvider(), 'does alpha things'), []);
-    assert.deepEqual(await findHints(t.db, new ThrowingProvider(), 'does alpha things'), []);
+    assert.deepEqual(await findHints(new SqliteBackend(t.db), new EmptyProvider(), 'does alpha things'), []);
+    assert.deepEqual(await findHints(new SqliteBackend(t.db), new ThrowingProvider(), 'does alpha things'), []);
   } finally { t.close(); }
 });
 

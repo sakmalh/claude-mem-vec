@@ -1,5 +1,6 @@
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { DEFAULT_HINT_LIMIT, DEFAULT_MAX_DISTANCE } from './skills/hints.ts';
 
 const int = (v: string | undefined, fallback: number): number => {
   const n = Number(v);
@@ -25,6 +26,9 @@ export interface Config {
   readonly hintLimit: number;
   readonly hintMaxDistance: number;
   readonly excludedProjects: readonly string[];
+  /** When set, the registry lives in MongoDB instead of the local SQLite file. */
+  readonly mongoUri: string | undefined;
+  readonly mongoDbName: string;
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
@@ -40,9 +44,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     workerHost: '127.0.0.1',
     skipTools: list(env['CMV_SKIP_TOOLS'], DEFAULT_SKIP_TOOLS),
     contextObservations: int(env['CMV_CONTEXT_OBSERVATIONS'], 30),
-    hintLimit: int(env['CMV_SKILL_HINT_LIMIT'], 3),
-    hintMaxDistance: Number(env['CMV_SKILL_HINT_THRESHOLD'] ?? 0.78),
+    hintLimit: int(env['CMV_SKILL_HINT_LIMIT'], DEFAULT_HINT_LIMIT),
+    hintMaxDistance: Number(env['CMV_SKILL_HINT_THRESHOLD'] ?? DEFAULT_MAX_DISTANCE),
     excludedProjects: list(env['CMV_EXCLUDED_PROJECTS'], []),
+    mongoUri: env['CMV_MONGODB_URI'],
+    mongoDbName: env['CMV_MONGODB_DB'] ?? 'claude_mem_vec',
   };
 }
 

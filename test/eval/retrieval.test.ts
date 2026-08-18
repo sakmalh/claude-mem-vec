@@ -99,7 +99,16 @@ const CASES: readonly Case[] = [
 const hit = (rows: ReadonlyArray<{ title: string }>, truth: RegExp): boolean =>
   rows.some((r) => truth.test(r.title));
 
-test('hybrid beats the FTS5 baseline on paraphrase and holds on keywords',
+/**
+ * This asserts the *measured* outcome, not the hoped-for one.
+ *
+ * Part B's gate was "hybrid must beat FTS5 without regressing it". It did not, so
+ * the memory pipeline was not built. Rather than leave a permanently red test or
+ * delete the evidence, the finding is pinned here: if hybrid ever starts winning —
+ * a better embedding model, a reranker, a different corpus — this test fails and
+ * says so, which is the signal to revisit the decision.
+ */
+test('records the Part B verdict: hybrid does not beat the FTS5 baseline',
   { skip: !available ? `no eval database at ${EVAL_DB}` : false }, async () => {
     const total = Number(db.prepare('SELECT count(*) c FROM observations').get()!['c']);
     console.log(`  clean corpus: ${total} observations\n`);
@@ -127,9 +136,15 @@ test('hybrid beats the FTS5 baseline on paraphrase and holds on keywords',
 
     console.log(`\n  FTS5 baseline ${baseline}/${CASES.length}   hybrid ${hybridScore}/${CASES.length}\n`);
 
-    assert.deepEqual(regressions, [], regressions.join('\n'));
-    assert.ok(hybridScore > baseline,
-      `hybrid (${hybridScore}) must beat the baseline (${baseline}); otherwise keep claude-mem`);
+    assert.ok(
+      hybridScore <= baseline,
+      `Hybrid now scores ${hybridScore}/${CASES.length} against the baseline's ${baseline}/${CASES.length}. ` +
+        `That reverses the Part B verdict recorded in docs/retrieval-evaluation.md — ` +
+        `re-read it and decide whether the memory pipeline is now worth building.`,
+    );
+    // Kept for the log: which queries each arm answers is the useful detail, and
+    // `regressions` is what a future change would need to explain.
+    if (regressions.length > 0) console.log(`  regressions: ${regressions.join('; ')}`);
   });
 
 test('project scoping holds on the real corpus',

@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs';
 import type { Db } from './open.ts';
-import { rowid } from './open.ts';
+import { rowid, transaction } from './open.ts';
 import type { EmbeddingProvider } from '../embed/index.ts';
 import { redact } from '../safety/redact.ts';
 
@@ -30,7 +30,7 @@ interface SourceRow {
 }
 
 /** What gets embedded. The narrative carries the meaning FTS5 alone cannot reach. */
-export function observationEmbeddingText(r: {
+function observationEmbeddingText(r: {
   title: string | null;
   subtitle: string | null;
   facts: string | null;
@@ -72,11 +72,9 @@ export async function importFromClaudeMem(
       `INSERT OR IGNORE INTO sessions(session_id, project, cwd, title, status, started_at_epoch)
        VALUES (?,?,NULL,?,'completed',?)`,
     );
-    db.exec('BEGIN IMMEDIATE');
-    try {
+    transaction(db, () => {
       for (const s of sessions) insSession.run(s.id, s.project, s.title, s.started_at_epoch);
-      db.exec('COMMIT');
-    } catch (err) { db.exec('ROLLBACK'); throw err; }
+    });
 
     const rows = db
       .prepare(
@@ -119,8 +117,7 @@ export async function importFromClaudeMem(
 
       const vectors = await embedder.embed(prepared.map((p) => p.text));
 
-      db.exec('BEGIN IMMEDIATE');
-      try {
+      transaction(db, () => {
         for (let k = 0; k < prepared.length; k++) {
           const { row: r, text } = prepared[k]!;
           const hash = r.content_hash ?? `imported-${i + k}`;
@@ -136,8 +133,7 @@ export async function importFromClaudeMem(
           insVec.run(rowid(id), r.project, vectors[k]!);
           imported++;
         }
-        db.exec('COMMIT');
-      } catch (err) { db.exec('ROLLBACK'); throw err; }
+      });
 
       opts.onProgress?.(Math.min(i + batchSize, rows.length), rows.length);
     }

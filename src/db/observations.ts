@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { Db } from './open.ts';
-import { rowid } from './open.ts';
+import { rowid, transaction } from './open.ts';
 
 export interface ObservationInput {
   readonly sessionId: string;
@@ -21,7 +21,7 @@ export interface ObservationInput {
   readonly embeddingModel: string;
 }
 
-export const contentHash = (o: ObservationInput): string =>
+const contentHash = (o: ObservationInput): string =>
   createHash('sha256')
     .update(o.title).update(' ')
     .update(o.subtitle).update(' ')
@@ -41,8 +41,7 @@ export function insertObservation(db: Db, o: ObservationInput, vector: Float32Ar
   if (existing) return Number(existing.id);
 
   const now = new Date();
-  db.exec('BEGIN IMMEDIATE');
-  try {
+  return transaction(db, () => {
     db.prepare(
       `INSERT INTO observations(session_id,project,cwd,type,title,subtitle,facts,narrative,
                                 concepts,files_read,files_modified,prompt_number,tool_use_id,
@@ -59,12 +58,8 @@ export function insertObservation(db: Db, o: ObservationInput, vector: Float32Ar
     const id = Number(db.prepare('SELECT last_insert_rowid() AS id').get()!['id']);
     db.prepare('INSERT INTO observations_vec(observation_id,project,embedding) VALUES (?,?,?)')
       .run(rowid(id), o.project, vector);
-    db.exec('COMMIT');
     return id;
-  } catch (err) {
-    db.exec('ROLLBACK');
-    throw err;
-  }
+  });
 }
 
 /**
@@ -73,15 +68,10 @@ export function insertObservation(db: Db, o: ObservationInput, vector: Float32Ar
  * id whose row no longer exists.
  */
 export function deleteObservation(db: Db, id: number): void {
-  db.exec('BEGIN IMMEDIATE');
-  try {
+  transaction(db, () => {
     db.prepare('DELETE FROM observations_vec WHERE observation_id = ?').run(rowid(id));
     db.prepare('DELETE FROM observations WHERE id = ?').run(id);
-    db.exec('COMMIT');
-  } catch (err) {
-    db.exec('ROLLBACK');
-    throw err;
-  }
+  });
 }
 
 /**
@@ -90,19 +80,14 @@ export function deleteObservation(db: Db, id: number): void {
  * before the cascade fires.
  */
 export function deleteSession(db: Db, sessionId: string): void {
-  db.exec('BEGIN IMMEDIATE');
-  try {
+  transaction(db, () => {
     const ids = db
       .prepare('SELECT id FROM observations WHERE session_id = ?')
       .all(sessionId) as Array<{ id: number }>;
     const delVec = db.prepare('DELETE FROM observations_vec WHERE observation_id = ?');
     for (const { id } of ids) delVec.run(rowid(Number(id)));
     db.prepare('DELETE FROM sessions WHERE session_id = ?').run(sessionId);
-    db.exec('COMMIT');
-  } catch (err) {
-    db.exec('ROLLBACK');
-    throw err;
-  }
+  });
 }
 
 /** Detects vectors whose observation is gone — the failure this module exists to prevent. */

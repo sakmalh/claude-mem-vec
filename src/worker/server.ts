@@ -2,8 +2,8 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { writeFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { loadConfig } from '../config.ts';
-import { openDb, assertEmbeddingModel } from '../db/open.ts';
 import { LocalEmbeddingProvider } from '../embed/local.ts';
+import { openBackend } from '../storage/index.ts';
 import { findHints, renderHintBlock } from '../skills/hints.ts';
 import { ensureToken, originIsSafe, tokenMatches } from './token.ts';
 
@@ -12,8 +12,7 @@ const MAX_BODY_BYTES = 256 * 1024; // S8
 const config = loadConfig();
 const token = ensureToken(config.dataDir);
 const embedder = new LocalEmbeddingProvider();
-const db = openDb(config.dbPath);
-assertEmbeddingModel(db, embedder.model);
+const backend = await openBackend(embedder.model, config);
 
 /** Carries an HTTP status so a malformed request is not reported as a server fault. */
 class HttpError extends Error {
@@ -65,7 +64,7 @@ const server = createServer((req, res) => {
           const prompt = typeof body.prompt === 'string' ? body.prompt : '';
           if (prompt.trim().length < 8) return send(res, 200, { block: '', hints: [] });
 
-          const hints = await findHints(db, embedder, prompt, {
+          const hints = await findHints(backend, embedder, prompt, {
             project: typeof body.project === 'string' ? body.project : undefined,
             maxDistance: config.hintMaxDistance,
             limit: config.hintLimit,
@@ -92,5 +91,5 @@ server.listen(config.workerPort, config.workerHost, () => {
 });
 
 for (const sig of ['SIGTERM', 'SIGINT'] as const) {
-  process.on(sig, () => { server.close(); db.close(); process.exit(0); });
+  process.on(sig, () => { server.close(); void backend.close(); process.exit(0); });
 }

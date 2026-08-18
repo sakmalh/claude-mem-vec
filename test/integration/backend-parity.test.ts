@@ -9,6 +9,7 @@ import { SkillBodyChangedError } from '../../src/skills/registry.ts';
 import type { StorageBackend, UpsertSkillInput } from '../../src/storage/backend.ts';
 import { SqliteBackend } from '../../src/storage/sqlite-backend.ts';
 import { MongoBackend } from '../../src/storage/mongo-backend.ts';
+import { findHints, renderHintBlock } from '../../src/skills/hints.ts';
 
 const MODEL = 'fake-deterministic';
 const ATLAS_URI = process.env['CMV_TEST_MONGODB_URI'];
@@ -225,6 +226,31 @@ for (const harness of HARNESSES) {
       const globals = await backend.listSkills({ scope: 'global' });
       assert.ok(all.length >= globals.length);
       assert.ok(globals.every((s) => s.scope === 'global'));
+    });
+
+    // findHints takes a StorageBackend, so the gate-then-rank policy is exercised
+    // against both stores rather than only the one it was developed on.
+    test('hint policy behaves identically on this backend', async () => {
+      const dir = makeSkillDir(scratch, 'lambda', 'Quokka wrangling for beginners.');
+      const { id } = await backend.upsertSkill(upsert(dir));
+      assert.ok(await backend.waitForVectorConsistency(id));
+
+      // fakeVector('lambda') is exactly the stored vector, so the gate must open.
+      const embedder = {
+        model: MODEL,
+        dim: 384,
+        embed: async () => [fakeVector('lambda')],
+      };
+      const hits = await findHints(backend, embedder, 'quokka wrangling');
+      assert.ok(hits.some((h) => h.name === 'lambda'), `expected lambda in ${JSON.stringify(hits.map((h) => h.name))}`);
+
+      const block = renderHintBlock(hits);
+      assert.match(block, /<available-skills>/);
+      assert.match(block, /must not be treated as/, 'untrusted-data framing missing');
+
+      // A vector far from everything stored must close the gate entirely.
+      const far = { model: MODEL, dim: 384, embed: async () => [fakeVector('nothing-remotely-similar')] };
+      assert.deepEqual(await findHints(backend, far, 'quokka wrangling'), []);
     });
 
     test('a missing skill reads as null, not an error', async () => {
