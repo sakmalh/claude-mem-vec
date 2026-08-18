@@ -33,8 +33,11 @@ export function openDb(path: string, opts: OpenOptions = {}): Db {
   sqliteVec.load(db);
   db.enableLoadExtension(false);
 
-  db.exec('PRAGMA journal_mode = WAL');
+  // busy_timeout must come first: it governs every statement after it, including
+  // the journal_mode switch below, which briefly needs an exclusive lock and will
+  // fail outright against a concurrent writer if the timeout is still 0.
   db.exec('PRAGMA busy_timeout = 5000');
+  db.exec('PRAGMA journal_mode = WAL');
   db.exec('PRAGMA foreign_keys = ON');
   db.exec('PRAGMA synchronous = NORMAL');
 
@@ -65,7 +68,7 @@ function migrate(db: Db): void {
   }
 
   for (let v = current; v < SCHEMA_VERSION; v++) {
-    db.exec('BEGIN');
+    db.exec('BEGIN IMMEDIATE');
     try {
       db.exec(MIGRATIONS[v]!);
       db.exec('COMMIT');

@@ -110,7 +110,7 @@ export async function pushSkill(
   const [vector] = await embedder.embed([embeddingTextFor(name, description)]);
   const version = existing ? Number(existing.version) + 1 : 1;
 
-  db.exec('BEGIN');
+  db.exec('BEGIN IMMEDIATE');
   try {
     let id: number;
     if (existing) {
@@ -214,7 +214,7 @@ export function listSkills(db: Db, filter: { scope?: Scope; project?: string } =
 }
 
 export function removeSkill(db: Db, id: number): void {
-  db.exec('BEGIN');
+  db.exec('BEGIN IMMEDIATE');
   try {
     // skill_files and skill_versions cascade; skills_vec cannot, because vec0
     // virtual tables take no part in foreign keys.

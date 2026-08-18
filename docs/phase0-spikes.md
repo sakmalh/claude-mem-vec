@@ -52,3 +52,27 @@ FTS5 arm exists to cover.
 
 Action: default the threshold to **0.20**, and treat calibration as a task for
 `cmv skills why` against real prompts rather than a guessed constant.
+
+## 5. Concurrency — `BEGIN` is not enough (found by test, post-Phase 0)
+
+Hooks are short-lived processes and the worker is long-lived, so multiple OS
+processes write to the same file. `PRAGMA busy_timeout = 5000` was set, yet 8
+concurrent writers failed immediately with `database is locked` (errcode 5).
+
+`BEGIN` opens a **deferred** transaction: SQLite takes the write lock lazily at the
+first write statement. Upgrading a read transaction to a write transaction there can
+deadlock, so SQLite returns `SQLITE_BUSY` **without honouring `busy_timeout`**.
+
+Every write transaction therefore uses **`BEGIN IMMEDIATE`**, which takes the write
+lock up front, where the timeout does apply. With that change 8 writers × 15 inserts
+complete with no losses, no orphan vectors, and a clean FTS integrity-check.
+
+### Follow-up: pragma ordering
+
+The same test then failed only *under full-suite load*, this time inside `openDb`
+at `PRAGMA journal_mode = WAL`. `busy_timeout` was being set immediately after it,
+so the WAL switch — which briefly needs an exclusive lock — ran with a zero timeout
+and failed outright against a concurrent writer.
+
+`busy_timeout` is now the **first** pragma executed on every connection. Both bugs
+were invisible to single-process tests and only appeared with real parallel writers.
