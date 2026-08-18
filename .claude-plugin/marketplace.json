@@ -1,0 +1,15 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "claude-mem-vec",
+  "description": "Semantic skill registry for Claude Code",
+  "owner": {
+    "name": "Akmal Hameed"
+  },
+  "plugins": [
+    {
+      "name": "claude-mem-vec",
+      "source": "./",
+      "description": "Push your skills to a local registry once; a hook surfaces only the relevant ones per prompt, and Claude loads a skill's instructions on demand through MCP."
+    }
+  ]
+}

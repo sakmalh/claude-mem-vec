@@ -81,8 +81,22 @@ No database to run, no daemon to install, no API key. The embedding model
 ### As a Claude Code plugin
 
 The repository is also a plugin: `hooks/hooks.json` registers the
-`UserPromptSubmit` hook and `.mcp.json` registers the MCP server. Both point at
-`dist/`, so run `npm run build` before installing it as a plugin from source.
+`UserPromptSubmit` hook, `.mcp.json` registers the MCP server, and both run the
+committed `dist/` bundles.
+
+```
+/plugin marketplace add /absolute/path/to/claude-mem-vec
+/plugin install claude-mem-vec
+```
+
+**Known limitation in 0.1.0:** the plugin needs its dependencies present in the
+plugin directory. `sqlite-vec` and `onnxruntime-node` ship native binaries, so
+unlike a pure-JS plugin they cannot be bundled into `dist/`, and Claude Code does
+not run `npm install` for you. Point the marketplace at a clone where you have
+already run `npm install` and it works; a self-installing setup hook is the
+obvious next step.
+
+The CLI has no such caveat and is the primary tested interface.
 
 ## Quick start
 
