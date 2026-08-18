@@ -29,7 +29,7 @@ server.registerTool(
   },
   async ({ query, limit }) => {
     let vector: Float32Array | null = null;
-    try { [vector] = await embedder.embed([query]); } catch { vector = null; }
+    try { vector = (await embedder.embed([query]))[0] ?? null; } catch { vector = null; }
 
     const hits = searchSkills(db, query, vector, { limit });
     const rows = hits.flatMap((hit) => {

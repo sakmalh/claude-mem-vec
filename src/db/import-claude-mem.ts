@@ -87,7 +87,7 @@ export async function importFromClaudeMem(
            JOIN sessions s ON s.session_id = o.memory_session_id
           ORDER BY o.id`,
       )
-      .all() as SourceRow[];
+      .all() as unknown as SourceRow[];
 
     let imported = 0;
     let skipped = 0;

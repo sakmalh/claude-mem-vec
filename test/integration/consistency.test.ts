@@ -88,7 +88,7 @@ test('FTS index stays internally consistent after churn', () => {
   const t = tempDb();
   try {
     const ids = [1, 2, 3].map((n) => seedOne(t.db, n, `Observation number ${n}`));
-    t.db.prepare('UPDATE observations SET title = ? WHERE id = ?').run('Rewritten', ids[1]);
+    t.db.prepare('UPDATE observations SET title = ? WHERE id = ?').run('Rewritten', ids[1]!);
     deleteObservation(t.db, ids[2]!);
 
     // FTS5's own checker catches desynchronization a MATCH query would hide.

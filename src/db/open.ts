@@ -51,26 +51,49 @@ export function openDb(path: string, opts: OpenOptions = {}): Db {
   return db;
 }
 
-function migrate(db: Db): void {
+function readVersion(db: Db): number {
   const hasMeta = db
     .prepare(`SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'`)
     .get();
-  const current = hasMeta
-    ? Number((db.prepare(`SELECT v FROM meta WHERE k='schema_version'`).get() as
-        | { v: string }
-        | undefined)?.v ?? 0)
-    : 0;
+  if (!hasMeta) return 0;
+  const row = db.prepare(`SELECT v FROM meta WHERE k='schema_version'`).get() as
+    | { v: string }
+    | undefined;
+  return Number(row?.v ?? 0);
+}
 
+function assertNotNewer(current: number): void {
   if (current > SCHEMA_VERSION) {
     throw new Error(
       `Database schema v${current} is newer than this build (v${SCHEMA_VERSION}). Upgrade claude-mem-vec.`,
     );
   }
+}
 
-  for (let v = current; v < SCHEMA_VERSION; v++) {
+/**
+ * Applies pending migrations, safely against other processes doing the same.
+ *
+ * A hook spawns the worker and hooks can run concurrently, so on a fresh install
+ * several processes may open the database within milliseconds of each other. The
+ * version must therefore be re-read *inside* the write transaction: BEGIN IMMEDIATE
+ * serialises the migrators, and whichever loses the race then sees the new version
+ * and does nothing. Checking only before the transaction let both processes decide
+ * to migrate, and the loser died on "table meta already exists".
+ */
+function migrate(db: Db): void {
+  assertNotNewer(readVersion(db));
+
+  if (readVersion(db) < SCHEMA_VERSION) {
     db.exec('BEGIN IMMEDIATE');
     try {
-      db.exec(MIGRATIONS[v]!);
+      const current = readVersion(db);
+      assertNotNewer(current);
+      for (let v = current; v < SCHEMA_VERSION; v++) db.exec(MIGRATIONS[v]!);
+      if (current < SCHEMA_VERSION) {
+        db.prepare(`INSERT OR REPLACE INTO meta(k, v) VALUES ('schema_version', ?)`).run(
+          String(SCHEMA_VERSION),
+        );
+      }
       db.exec('COMMIT');
     } catch (err) {
       db.exec('ROLLBACK');
@@ -78,15 +101,11 @@ function migrate(db: Db): void {
     }
   }
 
-  // Virtual tables are created outside the migration transaction because they
-  // depend on the loaded extension rather than on schema version.
+  // Virtual tables live outside the migration transaction: they depend on the
+  // loaded extension rather than on schema version. IF NOT EXISTS plus SQLite's
+  // own write lock makes this idempotent across processes.
   db.exec(VEC_TABLES);
 
-  if (current < SCHEMA_VERSION) {
-    db.prepare(`INSERT OR REPLACE INTO meta(k, v) VALUES ('schema_version', ?)`).run(
-      String(SCHEMA_VERSION),
-    );
-  }
   db.prepare(`INSERT OR IGNORE INTO meta(k, v) VALUES ('embedding_dim', ?)`).run(
     String(EMBEDDING_DIM),
   );

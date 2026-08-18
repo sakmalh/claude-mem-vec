@@ -12,7 +12,9 @@
   "scripts": {
     "test": "node --test 'test/unit/*.test.ts' 'test/integration/*.test.ts' 'test/security/*.test.ts'",
     "test:security": "node --test 'test/security/*.test.ts'",
-    "eval": "node --test 'test/eval/*.test.ts'"
+    "eval": "node --test 'test/eval/*.test.ts'",
+    "typecheck": "tsc --noEmit",
+    "check": "npm run typecheck && npm test"
   },
   "dependencies": {
     "@huggingface/transformers": "^4.2.0",
@@ -20,5 +22,9 @@
     "sqlite-vec": "0.1.9",
     "zod": "^4.4.3"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "devDependencies": {
+    "@types/node": "^26.2.0",
+    "typescript": "^5.9.3"
+  }
 }

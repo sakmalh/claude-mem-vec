@@ -15,15 +15,30 @@ const embedder = new LocalEmbeddingProvider();
 const db = openDb(config.dbPath);
 assertEmbeddingModel(db, embedder.model);
 
+/** Carries an HTTP status so a malformed request is not reported as a server fault. */
+class HttpError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
 async function readBody(req: IncomingMessage): Promise<unknown> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of req) {
     size += (chunk as Buffer).length;
-    if (size > MAX_BODY_BYTES) throw new Error('body too large');
+    if (size > MAX_BODY_BYTES) throw new HttpError(413, 'body too large');
     chunks.push(chunk as Buffer);
   }
-  return chunks.length === 0 ? {} : JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  if (chunks.length === 0) return {};
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  } catch {
+    // The parser's own message quotes the offending input back at the caller.
+    throw new HttpError(400, 'invalid JSON body');
+  }
 }
 
 const send = (res: ServerResponse, status: number, body: unknown): void => {
@@ -62,6 +77,7 @@ const server = createServer((req, res) => {
           return send(res, 404, { error: 'not found' });
       }
     } catch (err) {
+      if (err instanceof HttpError) return send(res, err.status, { error: err.message });
       send(res, 500, { error: err instanceof Error ? err.message : String(err) });
     }
   })();

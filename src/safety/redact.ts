@@ -47,7 +47,7 @@ export function redact(input: string): RedactionResult {
   const hits: string[] = [];
   let text = input;
   for (const { name, pattern } of RULES) {
-    text = text.replace(pattern, (match, ...groups) => {
+    text = text.replace(pattern, (_match, ...groups) => {
       hits.push(name);
       // Keep the variable name visible for env assignments; only the value is
       // secret, and the name is often what makes the observation useful.

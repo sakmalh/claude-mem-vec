@@ -47,7 +47,7 @@ const clampLimit = (n: number | undefined): number =>
 export function searchObservations(
   db: Db,
   queryText: string,
-  queryVector: Float32Array | null,
+  queryVector: Float32Array | null | undefined,
   opts: SearchOptions = {},
 ): SearchHit[] {
   return fuse(db, {
@@ -74,7 +74,7 @@ export function searchObservations(
 export function searchSkills(
   db: Db,
   queryText: string,
-  queryVector: Float32Array | null,
+  queryVector: Float32Array | null | undefined,
   opts: SearchOptions = {},
 ): SearchHit[] {
   return fuse(db, {
@@ -95,13 +95,16 @@ export function searchSkills(
   });
 }
 
+/** The subset of node:sqlite's input union this module actually binds. */
+type SqlParam = string | number | bigint | Float32Array;
+
 interface FuseSpec {
   readonly vecSql: string;
   readonly lexSql: string;
   readonly table: string;
   readonly extraFilter?: string;
   readonly queryText: string;
-  readonly queryVector: Float32Array | null;
+  readonly queryVector: Float32Array | null | undefined;
   readonly opts: SearchOptions;
 }
 
@@ -109,14 +112,14 @@ function fuse(db: Db, spec: FuseSpec): SearchHit[] {
   const { opts } = spec;
   const limit = clampLimit(opts.limit);
   const ftsQuery = toFtsQuery(spec.queryText);
-  const hasVec = spec.queryVector !== null;
+  const hasVec = spec.queryVector != null;
   const hasLex = ftsQuery.length > 0;
 
   // Degrade rather than fail: a cold embedding model leaves lexical search working,
   // and a query of pure punctuation leaves the vector arm working.
   if (!hasVec && !hasLex) return [];
 
-  const params: Record<string, unknown> = {};
+  const params: Record<string, SqlParam> = {};
   if (opts.project !== undefined) params['project'] = opts.project;
   if (hasVec) params['qvec'] = spec.queryVector;
   if (hasLex) params['qtext'] = ftsQuery;

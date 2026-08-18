@@ -45,7 +45,7 @@ export interface PushResult {
 }
 
 export class SkillBodyChangedError extends Error {
-  readonly name = 'SkillBodyChangedError';
+  override readonly name = 'SkillBodyChangedError';
   readonly skill: string;
   constructor(skill: string) {
     super(
@@ -107,7 +107,8 @@ export async function pushSkill(
     throw new SkillBodyChangedError(name);
   }
 
-  const [vector] = await embedder.embed([embeddingTextFor(name, description)]);
+  const vector = (await embedder.embed([embeddingTextFor(name, description)]))[0];
+  if (!vector) throw new Error(`Embedding provider returned no vector for skill "${name}"`);
   const version = existing ? Number(existing.version) + 1 : 1;
 
   db.exec('BEGIN IMMEDIATE');
@@ -206,7 +207,7 @@ export function getSkillById(db: Db, id: number): SkillRow | null {
 
 export function listSkills(db: Db, filter: { scope?: Scope; project?: string } = {}): SkillRow[] {
   const where: string[] = [];
-  const params: unknown[] = [];
+  const params: string[] = [];
   if (filter.scope) { where.push('scope = ?'); params.push(filter.scope); }
   if (filter.project) { where.push('project = ?'); params.push(filter.project); }
   const sql = `SELECT * FROM skills ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY name`;

@@ -64,6 +64,8 @@ async function cmdPush(dirs: string[], flags: Flags): Promise<void> {
   // A directory of skill directories is the common case (a plugin's skills/ folder).
   const targets = dirs.flatMap((dir) => {
     const abs = resolve(dir);
+    if (!existsSync(abs)) throw new Error(`no such directory: ${dir}`);
+    if (!statSync(abs).isDirectory()) throw new Error(`not a directory: ${dir}`);
     if (existsSync(join(abs, 'SKILL.md'))) return [abs];
     return readdirSync(abs)
       .map((n) => join(abs, n))
@@ -74,7 +76,8 @@ async function cmdPush(dirs: string[], flags: Flags): Promise<void> {
   for (const dir of targets) {
     try {
       const res = await pushSkill(d, embedder, readSkillDir(dir), {
-        scope, project, tags, source: dir,
+        scope, project, source: dir,
+        ...(tags ? { tags } : {}),
         ...(flags['force'] === true ? { force: true } : {}),
       });
       const shadow = res.shadowsGlobal ? '  [shadows a global skill]' : '';
@@ -89,6 +92,7 @@ async function cmdPush(dirs: string[], flags: Flags): Promise<void> {
 }
 
 async function cmdWhy(prompt: string): Promise<void> {
+  if (!prompt.trim()) throw new Error('usage: cmv skills why "<prompt>"');
   const d = db();
   const hints = await findHints(d, embedder, prompt, { project: projectFromCwd(process.cwd()) });
   console.log(`prompt: ${JSON.stringify(prompt)}\n`);
@@ -100,8 +104,8 @@ async function cmdWhy(prompt: string): Promise<void> {
     }
   }
   // The rejected tail is what makes the threshold tunable, so show it.
-  const [v] = await embedder.embed([prompt]);
-  const all = searchSkills(d, prompt, v ?? null, { limit: 8 });
+  const v = (await embedder.embed([prompt]))[0] ?? null;
+  const all = searchSkills(d, prompt, v, { limit: 8 });
   console.log(`\n  gate: distance <= ${config.hintMaxDistance}`);
   console.log('  nearest overall:');
   for (const hit of all.slice(0, 6)) {
@@ -115,7 +119,13 @@ async function main(): Promise<void> {
   const { positional, flags } = parseArgs(process.argv.slice(2));
   const [group, sub, ...rest] = positional;
 
-  if (group !== 'skills' || sub === undefined) { console.log(USAGE); return; }
+  if (group === undefined) { console.log(USAGE); return; }
+  if (group !== 'skills' || sub === undefined) {
+    console.error(`unknown command: ${[group, sub].filter(Boolean).join(' ')}\n`);
+    console.error(USAGE);
+    process.exitCode = 2;
+    return;
+  }
 
   switch (sub) {
     case 'push': return cmdPush(rest, flags);
@@ -146,10 +156,13 @@ async function main(): Promise<void> {
     }
 
     case 'search': {
+      const q = rest.join(' ').trim();
+      if (!q) throw new Error('usage: cmv skills search <query>');
       const d = db();
-      const q = rest.join(' ');
-      const [v] = await embedder.embed([q]);
-      for (const hit of searchSkills(d, q, v ?? null, { limit: 10 })) {
+      const v = (await embedder.embed([q]))[0] ?? null;
+      const hits = searchSkills(d, q, v, { limit: 10 });
+      if (hits.length === 0) { console.log('no matching skills'); return; }
+      for (const hit of hits) {
         const s = getSkillById(d, hit.id);
         console.log(`${(s?.name ?? '?').padEnd(20)} score=${hit.score.toFixed(4)}  ${s?.description.slice(0, 60) ?? ''}`);
       }
@@ -196,7 +209,9 @@ async function main(): Promise<void> {
     }
 
     default:
-      console.log(USAGE);
+      console.error(`unknown subcommand: skills ${sub}\n`);
+      console.error(USAGE);
+      process.exitCode = 2;
   }
 }
 

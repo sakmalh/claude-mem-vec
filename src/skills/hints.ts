@@ -56,7 +56,7 @@ export async function findHints(
 
   let vector: Float32Array | null = null;
   try {
-    [vector] = await embedder.embed([prompt]);
+    vector = (await embedder.embed([prompt]))[0] ?? null;
   } catch {
     vector = null;
   }
