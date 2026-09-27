@@ -1,5 +1,5 @@
 {
-  "description": "claude-mem-vec: injects relevant skill hints on each prompt",
+  "description": "claude-mem-vec: injects relevant skill hints on each prompt and when a command fails mid-turn; records skills loaded through the Skill tool",
   "hooks": {
     "UserPromptSubmit": [
       {
@@ -8,6 +8,30 @@
             "type": "command",
             "command": "node \"${CLAUDE_PLUGIN_ROOT}/dist/hooks.js\" UserPromptSubmit",
             "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Skill",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/dist/hooks.js\" PostToolUse",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/dist/hooks.js\" PostToolUseFailure",
+            "timeout": 5
           }
         ]
       }

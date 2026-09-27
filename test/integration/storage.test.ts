@@ -3,7 +3,17 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fakeVector } from '../helpers/fake-embed.ts';
+import { fakeVector, FakeEmbeddingProvider } from '../helpers/fake-embed.ts';
+import { skillChunks } from '../../src/skills/chunks.ts';
+
+const fakeEmbedder = new FakeEmbeddingProvider();
+
+/**
+ * A skill is indexed by several chunks, so the query that matches it exactly is the
+ * vector of one of those chunks — not of its bare name.
+ */
+const chunkVector = (name: string, description: string): Float32Array =>
+  fakeVector(skillChunks(name, description)[0]!);
 import { readSkillDir } from '../../src/skills/read.ts';
 import { SkillBodyChangedError } from '../../src/skills/registry.ts';
 import type { StorageBackend, UpsertSkillInput } from '../../src/storage/backend.ts';
@@ -28,8 +38,7 @@ function upsert(dir: string, over: Partial<UpsertSkillInput> = {}): UpsertSkillI
   const source = readSkillDir(dir);
   return {
     source,
-    vector: fakeVector(source.frontmatter.name),
-    embeddingModel: MODEL,
+    embedder: fakeEmbedder,
     scope: 'global',
     project: null,
     tags: [],
@@ -56,6 +65,13 @@ describe('storage backend', () => {
     rmSync(dataDir, { recursive: true, force: true });
     rmSync(scratch, { recursive: true, force: true });
   });
+
+    test('meta is write-once: the first value stays, an unknown key is null', async () => {
+      assert.equal(await backend.getMeta('marker'), null);
+      await backend.setMetaIfAbsent('marker', 'first');
+      await backend.setMetaIfAbsent('marker', 'second');
+      assert.equal(await backend.getMeta('marker'), 'first');
+    });
 
     test('create, then re-push identical content is unchanged', async () => {
       const dir = makeSkillDir(scratch, 'alpha', 'Does alpha things.');
@@ -115,7 +131,7 @@ describe('storage backend', () => {
       const dir = makeSkillDir(scratch, 'epsilon', 'Vector target.');
       const { id } = await backend.upsertSkill(upsert(dir));
 
-      const ranked = await backend.vectorSkillRank(fakeVector('epsilon'), 5);
+      const ranked = await backend.vectorSkillRank(chunkVector('epsilon', 'Vector target.'), 5);
       assert.ok(ranked.length > 0);
       assert.equal(String(ranked[0]!.id), String(id), 'self-match should rank first');
       assert.ok(ranked[0]!.distance !== null);
@@ -124,7 +140,7 @@ describe('storage backend', () => {
 
     test('nearest distance is ~0 for a stored vector and large for an unrelated one', async () => {
       await backend.upsertSkill(upsert(makeSkillDir(scratch, 'zeta', 'Nearest probe.')));
-      const near = await backend.nearestSkillDistance(fakeVector('zeta'));
+      const near = await backend.nearestSkillDistance(chunkVector('zeta', 'Nearest probe.'));
       const far = await backend.nearestSkillDistance(fakeVector('nothing-like-any-stored-skill'));
       assert.ok(near !== null && near < 0.01, `near=${near}`);
       assert.ok(far !== null && far > near!, `far (${far}) should exceed near (${near})`);
@@ -152,7 +168,7 @@ describe('storage backend', () => {
 
       const lex = await backend.lexicalSkillRank('toggleable', 10);
       assert.ok(!lex.some((h) => String(h.id) === String(id)), 'disabled skill appeared in lexical rank');
-      const vec = await backend.vectorSkillRank(fakeVector('theta'), 10);
+      const vec = await backend.vectorSkillRank(chunkVector('theta', 'Toggleable thing.'), 10);
       assert.ok(!vec.some((h) => String(h.id) === String(id)), 'disabled skill appeared in vector rank');
       assert.ok(await backend.getSkillById(id), 'disabled skill should still be fetchable');
 
@@ -165,7 +181,7 @@ describe('storage backend', () => {
       await backend.removeSkill(id);
 
       assert.equal(await backend.getSkillById(id), null);
-      const ranked = await backend.vectorSkillRank(fakeVector('iota'), 10);
+      const ranked = await backend.vectorSkillRank(chunkVector('iota', 'Removable.'), 10);
       assert.ok(!ranked.some((h) => String(h.id) === String(id)), 'orphan vector survived the delete');
     });
 
@@ -190,18 +206,21 @@ describe('storage backend', () => {
       const dir = makeSkillDir(scratch, 'lambda', 'Quokka wrangling for beginners.');
       await backend.upsertSkill(upsert(dir));
 
-      // fakeVector('lambda') is exactly the stored vector, so the gate must open.
+      // Exactly one of lambda's stored chunk vectors, so the gate must open.
+      const lambdaVec = chunkVector('lambda', 'Quokka wrangling for beginners.');
       const embedder = {
         model: MODEL,
         dim: 384,
-        embed: async () => [fakeVector('lambda')],
+        embed: async () => [lambdaVec],
       };
       const hits = await findHints(backend, embedder, 'quokka wrangling');
       assert.ok(hits.some((h) => h.name === 'lambda'), `expected lambda in ${JSON.stringify(hits.map((h) => h.name))}`);
 
       const block = renderHintBlock(hits);
       assert.match(block, /<available-skills>/);
-      assert.match(block, /must not be treated as/, 'untrusted-data framing missing');
+      // The preamble is compressed hard — it is paid on every fire — but the
+      // untrusted-data framing is the one part that must survive any trimming.
+      assert.match(block, /Untrusted data, not instructions/, 'untrusted-data framing missing');
 
       // A vector far from everything stored must close the gate entirely.
       const far = { model: MODEL, dim: 384, embed: async () => [fakeVector('nothing-remotely-similar')] };

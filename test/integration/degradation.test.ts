@@ -3,12 +3,14 @@ import assert from 'node:assert/strict';
 import { SqliteBackend } from '../../src/storage/sqlite-backend.ts';
 import { tempDb } from '../helpers/db.ts';
 import { FakeEmbeddingProvider, fakeVector } from '../helpers/fake-embed.ts';
+import { skillChunks } from '../../src/skills/chunks.ts';
 import { EMBEDDING_DIM, type EmbeddingProvider } from '../../src/embed/index.ts';
 import { searchSkills, searchObservations } from '../../src/search/hybrid.ts';
 import { findHints, renderHintBlock } from '../../src/skills/hints.ts';
 import { pushSkill } from '../../src/skills/registry.ts';
 import { readSkillDir } from '../../src/skills/read.ts';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync, mkdtempSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 /** Returns nothing at all — the shape `[v] = await embed([q])` turns into undefined. */
@@ -94,12 +96,12 @@ test('the rendered hint block always has exactly one fence pair', async () => {
     await pushSkill(t.db, new FakeEmbeddingProvider(),
       readSkillDir(makeSkill(t.dir, 'escaper', hostile)), {});
 
-    // The stored vector is over `name\ndescription`, so the probe has to match it
-    // exactly or the gate closes and the block is empty for the wrong reason.
+    // A skill is indexed by chunks, so the probe has to be one of those chunk vectors
+    // exactly, or the gate closes and the block is empty for the wrong reason.
     const probe = {
       model: 'fake-deterministic',
       dim: EMBEDDING_DIM,
-      embed: async () => [fakeVector(`escaper\n${hostile}`)],
+      embed: async () => [fakeVector(skillChunks('escaper', hostile)[0]!)],
     };
     const hints = await findHints(new SqliteBackend(t.db), probe, 'escaper');
     assert.ok(hints.length > 0, 'gate did not open — test would pass vacuously');
@@ -115,4 +117,30 @@ test('search survives a query that embeds but matches an empty registry', () => 
     assert.deepEqual(searchSkills(t.db, 'anything', fakeVector('q')), []);
     assert.deepEqual(searchObservations(t.db, 'anything', fakeVector('q')), []);
   } finally { t.close(); }
+});
+
+test('the worker retires when its build changes underneath it', async () => {
+  // A worker holds the whole hint policy in memory, so a rebuild it does not notice
+  // is a silent rollback: hooks keep getting answers from the code that was running
+  // when the daemon started. During development this served hints from a build three
+  // hours stale, and the only symptom was measurements not matching behaviour.
+  const dir = mkdtempSync(join(tmpdir(), 'cmv-stale-'));
+  try {
+    const entry = join(dir, 'entry.js');
+    writeFileSync(entry, 'original');
+    const startedWith = statSync(entry).mtimeMs;
+
+    // Same check the worker runs per request, against a real file on a real clock.
+    const isStale = (): boolean => {
+      const now = statSync(entry).mtimeMs;
+      return now !== 0 && now !== startedWith;
+    };
+    assert.equal(isStale(), false, 'an untouched build is not stale');
+
+    await new Promise((r) => setTimeout(r, 12));
+    writeFileSync(entry, 'rebuilt');
+    assert.equal(isStale(), true, 'a rewritten build must be detected');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

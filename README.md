@@ -16,17 +16,18 @@ created   mem-search v1
 … 19 skills
 
 $ cmv skills why "turn this report into slides"
-  gate: nearest distance 0.4333 <= 0.78
-  would inject, ranked by BM25:
-    wowerpoint           score=12.0093
-    timeline-report      score=4.3971
+  gate: nearest distance 0.4333 <= 0.7800 (19 skills)
+  would inject, ranked by RRF over both arms:
+    wowerpoint           score=0.0328
+    timeline-report      score=0.0161
 
 $ cmv skills why "rename this variable to userId"
   no skills pass the relevance gate — nothing would be injected
 ```
 
-**Measured on the 19 bundled claude-mem skills: top-1 10/10, top-3 10/10 on
-held-out prompts, with zero false positives on unrelated prompts.**
+**Measured on the 19 bundled claude-mem skills: top-1 8/10, top-3 10/10 on held-out
+prompts, with zero false positives on unrelated prompts. At 98 skills from five
+unrelated authors: top-1 10/13, top-3 11/13, still zero false positives.**
 
 ---
 
@@ -130,12 +131,13 @@ The `description` is what matching runs against, so write it as trigger conditio
 ```
 prompt ──► UserPromptSubmit hook ──► worker daemon (model kept warm)
                                           │
-                                    vec0 KNN ── nearest distance > 0.78?
-                                          │        └─► stay silent
+                                    vec0 KNN ── outside the gate? ────┐
+                                          │      (scales with size)  │
+                                          │        stay silent ◄─────┘
                                           │
-                                    FTS5 BM25 ── rank the candidates
+                                    RRF (vector + BM25) ── rank the candidates
                                           │
-                              <available-skills> block, top 3
+                              <available-skills> block, up to 8, each inside the gate
 ```
 
 One SQLite file holds the documents, the FTS5 index and the vectors, so a write is
@@ -162,19 +164,119 @@ Fusing them lands *between* the two, worse than either at its own job.
 So the vector arm decides **whether** to hint and the lexical arm decides **what**.
 Raw numbers: [`docs/arm-roles.md`](docs/arm-roles.md).
 
-### The relevance gate is calibrated, not guessed
+### Hints also arrive mid-turn, but only when something fails
 
-`CMV_SKILL_HINT_THRESHOLD` defaults to a cosine distance of **0.78**, measured
-against real skills:
+A third hook, `PostToolUse` on the `Skill` tool, adds nothing to context: it tells the
+worker when Claude loaded a skill through Claude Code's own Skill tool, so a registry
+skill that also lives in `~/.claude/skills` is counted as a load whichever door it
+went through. If you wired the hooks by hand in `~/.claude/settings.json` rather than
+through the plugin, add that entry too (matcher `Skill`, command
+`node dist/hooks.js PostToolUse`).
 
-| | distance range |
-|---|---|
-| prompts with a genuine match | 0.43 – 0.75 |
-| unrelated prompts | 0.82 – 0.98 |
+The prompt is not where the work is described, so a `PostToolUseFailure` hook reads
+the work itself. It fires on one thing: **a shell command that failed.**
 
-0.78 sits in the gap. The number is **model-specific** — `gte-small` puts unrelated
-prompts at ~0.21 on the same task — so recalibrate with `cmv skills why` before
-changing models. See [`docs/threshold-calibration.md`](docs/threshold-calibration.md).
+The event name matters. Claude Code runs `PostToolUse` only after a tool *succeeds*,
+and hands failures to `PostToolUseFailure` with the error text in an `error` field.
+The first version listened on `PostToolUse` and was silent for two weeks of real use
+while its unit tests, which never went through the hook, stayed green. The regression
+test now feeds Claude Code's actual payloads through the bundled hook
+(`test/integration/activity-hook.test.ts`), and a success whose output merely mentions
+"error" is one of its cases.
+
+```
+pytest -> AssertionError: expected 200 got 500
+  -> python-testing-patterns   (distance 0.356)
+
+git rebase main -> CONFLICT (content): Merge conflict in src/app.ts
+  -> resolving-merge-conflicts (distance 0.389)
+
+ls /nope -> No such file or directory
+npm test -> 186 passing
+  -> silent
+```
+
+File writes were in the first version and were removed after measurement. Six
+different gating signals — absolute distance, top-2 margin, top-5 spread, skill
+breadth, BM25 over distinctive tokens, and token document frequency — all failed to
+separate a write worth interrupting for from a routine one. The reason is structural:
+every file write is "writing some kind of code", and in a large registry there is
+always a skill about writing that kind of code. Editing `src/types.ts` reaches
+`typescript-pro` at distance 0.344, closer than most genuine matches.
+
+A failure is different — its text is prose carrying domain vocabulary, and the
+failures no skill can help with (`command not found`, `Permission denied`) sit far
+from everything. Measured at **0/6 false positives**, with the right skill ranked
+first in every hit. Full numbers in
+[`docs/mid-turn-hints.md`](docs/mid-turn-hints.md).
+
+Three further limits, because this still runs on every tool call:
+
+- **Only `Bash` reaches the worker.** Everything else costs one Set lookup.
+- **A skill is offered once per session**, never repeated.
+- **Three hints per session, then silence** — one skill per hint.
+  `CMV_ACTIVITY_HINT_BUDGET=0` turns it off.
+
+The distance gate is the same as at prompt time; measured, it needed no adjustment.
+
+### The block is a shortlist, not a recommendation
+
+The catalogue names up to **8** nearest skills, each individually inside the distance
+gate and within **0.25** of the nearest one (so a clear leader is not padded with
+filler that merely clears the gate), and tells Claude to load a fitting one with `mcp__cmv__get_skill` — naming the
+tool by the identifier Claude actually sees, and spelling out the `ToolSearch` step
+Claude Code requires before a deferred MCP tool can be called. Precision belongs to
+the reader, the only component that can actually judge relevance. Six attempts at
+making that judgement with cosine distance are recorded in
+[`docs/mid-turn-hints.md`](docs/mid-turn-hints.md); none worked, and that is what
+prompted the change.
+
+**Why `/context` never lists these skills.** That view shows skills registered with
+Claude Code itself (`~/.claude/skills`, `.claude/skills`, plugins). Registry skills
+are deliberately not registered that way — bodies enter context only through
+`get_skill` ([`docs/security.md`](docs/security.md), S1) — and hook-injected context
+is not itemised there. The block is a list of names attached to your prompt, hidden
+from the transcript by default. To see what was offered, use `cmv log`, or set
+`CMV_HINT_SHOW=1` to keep the block in the transcript view and get a one-line
+status message naming the shortlisted skills.
+
+| gate | limit | recall | fires on noise |
+|---|---|---|---|
+| 0.62 | 3 | 7/14 | 7/22 |
+| **0.66** | **8** | **10/14** | **9/22** |
+| 0.80 | 10 | 13/14 | 22/22 |
+
+"Fires on noise" is a cost now, not a failure — nothing acts on those entries.
+Silence is still the common case: `yes continue` and `what is 2 + 2` produce nothing.
+
+Two weeks of the real log showed where that framing leaked. Every fire was exactly 8
+entries, because the gate checked only the nearest skill and the list was padded from
+whatever fusion returned. Seven generic skills — about Claude, agents, plans — sat in
+94% of shortlists. And a fifth of what the hook saw was machine text: task
+notifications, pasted tracebacks, the word `continue`. Three changes, each measured on
+the same 191-skill registry:
+
+- **Every entry passes the gate on its own.** A shortlist is as long as the number of
+  individually plausible skills, not the limit.
+- **Skills that fire on everything weigh less.** The log is the corpus: a skill in half
+  the shortlists counts for half. `cmv skills hubs` shows the weights;
+  `CMV_HUB_DEMOTE=off` turns it off.
+- **Machine text and single words are refused** before the round trip.
+
+| | entries per positive prompt | negatives firing | hub entries |
+|---|---|---|---|
+| before | 8.0 | 5/12 (40 entries) | 18/168 |
+| after | 3.9 | 4/12 (19 entries) | 2/81 |
+
+Recall held: the wanted skill stayed in the list on 16/16 positives, top-1 moved from
+14 to 13. Numbers in [`docs/shortlist.md`](docs/shortlist.md).
+
+The block is kept cheap deliberately: a two-line preamble, and one **sentence** per
+skill rather than the whole description, since the opening sentence says what a skill
+is for and the rest is trigger phrasing aimed at retrieval that has already happened.
+That is **194 tokens per prompt** averaged over a real session log, against 357 before
+trimming and 2–5k for a single `SKILL.md` once actually loaded.
+Numbers in [`docs/shortlist.md`](docs/shortlist.md).
 
 ## Commands
 
@@ -184,14 +286,15 @@ changing models. See [`docs/threshold-calibration.md`](docs/threshold-calibratio
 | `cmv skills list` | What's in the registry. `--scope --project` |
 | `cmv skills show <name>` | Metadata and full body |
 | `cmv skills search <query>` | Search the registry directly |
-| `cmv skills why "<prompt>"` | **Explain what would be hinted, and why** |
+| `cmv skills why "<prompt>"` | **Explain what would be hinted, and why.** `--json` for the gated list, machine-readable |
 | `cmv skills dupes` | Find skills that say the same thing under different names |
 | `cmv skills diff <name> <dir>` | Show what a push would change — the review step `--force` depends on |
 | `cmv skills pull <name> [dir]` | Materialize to `.claude/skills/<name>/` |
 | `cmv skills enable\|disable <name>` | Keep a skill but stop hinting it |
 | `cmv skills rm <name>` | Delete |
 | `cmv skills stats` | Fetch counts — which skills Claude actually loaded |
-| `cmv log [n]` | Recent gate decisions — what fired, and what nearly did |
+| `cmv skills hubs` | Skills that get shortlisted on everything, and the rank weight that costs them |
+| `cmv log [n]` | Recent gate decisions, and conversion: loads a shortlist named first, from when load logging began |
 | `cmv import --from-claude-mem [path]` | Import observations from a claude-mem database |
 | `cmv reindex` | Re-embed every skill with the current model |
 | `cmv doctor` | Check the install: database, model, worker, registry |
@@ -200,6 +303,31 @@ changing models. See [`docs/threshold-calibration.md`](docs/threshold-calibratio
 `cmv skills why` is the one to reach for when tuning. It shows the gate decision,
 the BM25 ranking inside it, and the near misses that did *not* pass — which is what
 makes the threshold adjustable rather than magic.
+
+`--json` prints the same gated decision for a caller to parse. Reach for it instead
+of `search_skills` whenever something downstream has to *choose* between skills:
+`search_skills` has no gate and no margin, so it returns however many rows it is
+asked for. For "write a presentation deck with slides" it returns `pptx` alongside
+`readme` and `radix-ui-design-system` at nearly the same score; `why --json` returns
+`pptx` alone, and for "yes continue that sounds fine" it returns nothing.
+
+## Picking a skill yourself
+
+The shortlist is addressed to Claude, which decides on its own whether to load
+anything. `commands/pick.md` is the other way round: `/pick <task>` puts the gated
+list in front of *you* as checkboxes and loads what you tick — one skill or several.
+
+It is a plugin command, so it is found automatically when cmv is installed as a
+plugin. Wired by hand instead, link it:
+
+```bash
+mkdir -p ~/.claude/commands
+ln -sfn "$PWD/commands/pick.md" ~/.claude/commands/pick.md
+```
+
+Picks go through `get_skill`, so they appear in `cmv log` with `via: 'mcp'` next to
+hook-driven loads — which is what makes "does choosing convert better than being
+told?" a question the log can answer.
 
 ## Duplicate detection
 
@@ -257,10 +385,15 @@ All optional. The defaults require no setup.
 | `CMV_DATA_DIR` | `~/.claude-mem-vec` | Where the database and worker token live |
 | `CMV_DB_PATH` | `$CMV_DATA_DIR/memory.db` | Database file |
 | `CMV_WORKER_PORT` | `37711` | claude-mem holds 37700, so these coexist |
-| `CMV_SKILL_HINT_THRESHOLD` | `0.78` | Max cosine distance before hinting anything |
-| `CMV_SKILL_HINT_LIMIT` | `3` | Maximum hints per prompt |
+| `CMV_SKILL_HINT_THRESHOLD` | scales with registry size | Pin the max cosine distance before hinting |
+| `CMV_SKILL_HINT_LIMIT` | `8` | Maximum shortlist entries per prompt |
+| `CMV_SKILL_HINT_MARGIN` | `0.25` | How far an entry may trail the nearest skill and still be listed; `1` disables it |
+| `CMV_ACTIVITY_HINT_BUDGET` | `3` | Mid-turn hints per session; `0` disables them |
+| `CMV_ACTIVITY_HINT_LIMIT` | `1` | Skills named in one mid-turn hint |
 | `CMV_EXCLUDED_PROJECTS` | none | Comma-separated projects to skip entirely |
 | `CMV_HINT_LOG` | `on` | Set `off` to stop recording gate decisions |
+| `CMV_HUB_DEMOTE` | `on` | Set `off` to rank on fusion alone, ignoring how often a skill has fired |
+| `CMV_HINT_SHOW` | off | Set `1` to show the injected shortlist in the transcript view and as a status line. Hooks read the environment Claude Code was launched with, so export it first or set it under `env` in `~/.claude/settings.json` |
 
 ## Security
 
@@ -268,7 +401,8 @@ A skill body is a set of instructions Claude will follow, so the registry is a t
 boundary. Full model in [`docs/security.md`](docs/security.md); the short version:
 
 - **Hints carry names and descriptions only.** Bodies enter context solely through
-  an explicit `get_skill` call. This is the primary control, not an optimisation.
+  an explicit `get_skill` (`mcp__cmv__get_skill`) call. This is the primary control,
+  not an optimisation.
 - **Skill bodies are never updated silently.** A changed body is refused, and the
   refusal points at `cmv skills diff` so the change can actually be reviewed before
   `--force`. A review step you cannot perform is not a control.
@@ -329,7 +463,7 @@ Reproduce with `cmv import --from-claude-mem` then `npm run eval`.
 | Document | Contents |
 |---|---|
 | [`docs/arm-roles.md`](docs/arm-roles.md) | Why gating and ranking use different arms |
-| [`docs/threshold-calibration.md`](docs/threshold-calibration.md) | How 0.78 was measured |
+| [`docs/threshold-calibration.md`](docs/threshold-calibration.md) | How the gate was measured, and why it scales |
 | [`docs/storage.md`](docs/storage.md) | What's in the file, scale numbers, why not MongoDB |
 | [`docs/security.md`](docs/security.md) | Threat model and findings S1–S8 |
 | [`docs/retrieval-evaluation.md`](docs/retrieval-evaluation.md) | The Part B evaluation and its verdict |

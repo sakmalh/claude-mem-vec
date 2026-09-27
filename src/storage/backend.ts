@@ -1,4 +1,5 @@
 import type { Scope, SkillRow, SourceType } from '../skills/registry.ts';
+import type { EmbeddingProvider } from '../embed/index.ts';
 import type { SkillSource } from '../skills/read.ts';
 
 /**
@@ -32,7 +33,14 @@ export interface StorageBackend {
   setEnabled(id: SkillId, enabled: boolean): Promise<void>;
   recordFetch(id: SkillId): Promise<void>;
 
+  /** Small write-once key/value store beside the skills: markers, not configuration. */
+  getMeta(key: string): Promise<string | null>;
+  setMetaIfAbsent(key: string, value: string): Promise<void>;
+
   skillFiles(id: SkillId): Promise<StoredFile[]>;
+
+  /** How many skills the gate is choosing between. Sets the scale-aware threshold. */
+  enabledSkillCount(): Promise<number>;
 
   /** Cosine distance to the closest enabled skill, or null when the store is empty. */
   nearestSkillDistance(vector: Float32Array): Promise<number | null>;
@@ -43,15 +51,21 @@ export interface StorageBackend {
   /** Ascending cosine distance. Used to rank when lexical finds nothing. */
   vectorSkillRank(vector: Float32Array, limit: number): Promise<ScoredId[]>;
 
+  /**
+   * Reciprocal-rank fusion of both arms. Ranks better than either arm alone once
+   * the registry outgrows a couple of dozen skills (docs/arm-roles.md).
+   */
+  fusedSkillRank(query: string, vector: Float32Array, limit: number): Promise<ScoredId[]>;
+
   /** Fetch counts, most-used first — which skills actually earn their keep. */
   skillStats(): Promise<SkillStat[]>;
 
   /**
-   * Replaces a skill's stored vector without touching its content. Used by
-   * reindex after an embedding-model change, where the text is unchanged but
-   * every vector is invalid.
+   * Replaces every vector a skill is indexed by, without touching its content. Used
+   * by reindex after an embedding-model change, where the text is unchanged but every
+   * vector is invalid. A skill has one vector per chunk — see skills/chunks.ts.
    */
-  replaceVector(id: SkillId, vector: Float32Array, embeddingModel: string): Promise<void>;
+  replaceVectors(id: SkillId, vectors: readonly Float32Array[], embeddingModel: string): Promise<void>;
 }
 
 /** SQLite rowid. Kept as a named type so callers do not assume a numeric shape. */
@@ -83,8 +97,12 @@ export interface ListFilter {
 
 export interface UpsertSkillInput {
   readonly source: SkillSource;
-  readonly vector: Float32Array;
-  readonly embeddingModel: string;
+  /**
+   * The provider itself rather than a precomputed vector: a skill is indexed by
+   * several chunks whose count depends on its description, so the caller cannot know
+   * how many vectors to hand over. See skills/chunks.ts.
+   */
+  readonly embedder: EmbeddingProvider;
   readonly scope: Scope;
   readonly project: string | null;
   readonly tags: readonly string[];

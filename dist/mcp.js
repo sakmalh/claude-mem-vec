@@ -18,8 +18,9 @@ function sanitizeForInjection(raw, maxLength = 200) {
 }
 
 // src/skills/hints.ts
-var DEFAULT_MAX_DISTANCE = 0.78;
-var DEFAULT_HINT_LIMIT = 3;
+var DEFAULT_HINT_LIMIT = 8;
+var DEFAULT_ACTIVITY_HINT_LIMIT = 1;
+var DEFAULT_HINT_MARGIN = 0.25;
 
 // src/config.ts
 var int = (v, fallback) => {
@@ -48,9 +49,16 @@ function loadConfig(env = process.env) {
     skipTools: list(env["CMV_SKIP_TOOLS"], DEFAULT_SKIP_TOOLS),
     contextObservations: int(env["CMV_CONTEXT_OBSERVATIONS"], 30),
     hintLimit: int(env["CMV_SKILL_HINT_LIMIT"], DEFAULT_HINT_LIMIT),
-    hintMaxDistance: Number(env["CMV_SKILL_HINT_THRESHOLD"] ?? DEFAULT_MAX_DISTANCE),
+    hintMaxDistance: env["CMV_SKILL_HINT_THRESHOLD"] === void 0 ? void 0 : Number(env["CMV_SKILL_HINT_THRESHOLD"]),
+    hintMargin: env["CMV_SKILL_HINT_MARGIN"] === void 0 ? DEFAULT_HINT_MARGIN : int(env["CMV_SKILL_HINT_MARGIN"], DEFAULT_HINT_MARGIN),
+    // 0 disables mid-turn hinting entirely, which is the escape hatch for anyone who
+    // finds any interruption worse than a missed skill.
+    activityHintBudget: Number(env["CMV_ACTIVITY_HINT_BUDGET"] ?? 3),
+    activityHintLimit: Number(env["CMV_ACTIVITY_HINT_LIMIT"] ?? DEFAULT_ACTIVITY_HINT_LIMIT),
     excludedProjects: list(env["CMV_EXCLUDED_PROJECTS"], []),
-    hintLog: (env["CMV_HINT_LOG"] ?? "on").toLowerCase() !== "off"
+    hintLog: (env["CMV_HINT_LOG"] ?? "on").toLowerCase() !== "off",
+    hubDemote: (env["CMV_HUB_DEMOTE"] ?? "on").toLowerCase() !== "off",
+    hintShow: ["1", "on", "true"].includes((env["CMV_HINT_SHOW"] ?? "").toLowerCase())
   };
 }
 var projectFromCwd = (cwd) => cwd.split(/[\\/]/).filter(Boolean).pop() ?? "unknown";
@@ -62,7 +70,7 @@ import { dirname } from "node:path";
 import * as sqliteVec from "sqlite-vec";
 
 // src/db/schema.ts
-var SCHEMA_VERSION = 1;
+var SCHEMA_VERSION = 2;
 var EMBEDDING_DIM = 384;
 var V1 = `
 CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
@@ -247,7 +255,15 @@ CREATE VIRTUAL TABLE IF NOT EXISTS skills_vec USING vec0(
   skill_id INTEGER PRIMARY KEY,
   embedding FLOAT[${EMBEDDING_DIM}] distance_metric=cosine);
 `;
-var MIGRATIONS = [V1];
+var V2 = `
+DROP TABLE IF EXISTS skills_vec;
+CREATE VIRTUAL TABLE skills_vec USING vec0(
+  chunk_id INTEGER PRIMARY KEY,
+  skill_id INTEGER,
+  chunk_index INTEGER,
+  embedding FLOAT[${EMBEDDING_DIM}] distance_metric=cosine);
+`;
+var MIGRATIONS = [V1, V2];
 
 // src/db/open.ts
 function transaction(db2, fn) {
@@ -356,13 +372,23 @@ function toFtsQuery(raw) {
 // src/search/hybrid.ts
 var RRF_K = 60;
 var ARM_LIMIT = 50;
+var VEC_ARM_LIMIT = ARM_LIMIT * 8;
 var clampLimit = (n) => Math.min(Math.max(Math.trunc(n ?? 10), 1), 100);
 function searchSkills(db2, queryText, queryVector, opts = {}) {
   return fuse(db2, {
-    vecSql: `SELECT v.skill_id AS id, v.distance,
-                    ROW_NUMBER() OVER (ORDER BY v.distance) AS rank
-               FROM skills_vec v
-              WHERE v.embedding MATCH :qvec AND k = ${ARM_LIMIT}`,
+    // A skill is scored by its closest chunk, not by an average: the whole point of
+    // indexing sentences separately is that one matching trigger should count for as
+    // much as if the description said nothing else.
+    // MATERIALIZED is load-bearing: without it SQLite folds the aggregate into the
+    // vec0 scan, and vec0 rejects any KNN query carrying more than a bare
+    // `ORDER BY distance`.
+    vecSql: `WITH knn AS MATERIALIZED (
+               SELECT v.skill_id AS id, v.distance AS distance
+                 FROM skills_vec v
+                WHERE v.embedding MATCH :qvec AND k = ${VEC_ARM_LIMIT})
+             SELECT id, min(distance) AS distance,
+                    ROW_NUMBER() OVER (ORDER BY min(distance)) AS rank
+               FROM knn GROUP BY id`,
     lexSql: `SELECT f.rowid AS id,
                     ROW_NUMBER() OVER (ORDER BY f.rank) AS rank
                FROM skills_fts f
@@ -458,17 +484,39 @@ function recordFetch(db2, id) {
     "UPDATE skills SET fetched_count = fetched_count + 1, last_fetched_at = ? WHERE id = ?"
   ).run((/* @__PURE__ */ new Date()).toISOString(), id);
 }
+function setMetaIfAbsent(db2, key, value) {
+  db2.prepare("INSERT OR IGNORE INTO meta(k, v) VALUES (?, ?)").run(key, value);
+}
+
+// src/skills/hint-log.ts
+import { appendFileSync, existsSync, readFileSync, renameSync, statSync } from "node:fs";
+import { join as join2 } from "node:path";
+var MAX_BYTES = 2 * 1024 * 1024;
+var fetchLogPath = (dataDir) => join2(dataDir, "fetches.jsonl");
+var FETCH_LOG_SINCE_KEY = "fetch_log_since";
+function fetchEntry(args) {
+  return { at: (/* @__PURE__ */ new Date()).toISOString(), project: args.project, name: args.name, via: args.via };
+}
+function appendFetchLog(dataDir, entry) {
+  try {
+    if (!existsSync(dataDir)) return;
+    appendFileSync(fetchLogPath(dataDir), JSON.stringify(entry) + "\n", { encoding: "utf8", mode: 384 });
+  } catch {
+  }
+}
+var CONVERSION_WINDOW_MS = 30 * 60 * 1e3;
 
 // src/mcp/server.ts
 var config = loadConfig();
 var embedder = new LocalEmbeddingProvider();
 var db = openDb(config.dbPath);
+setMetaIfAbsent(db, FETCH_LOG_SINCE_KEY, (/* @__PURE__ */ new Date()).toISOString());
 var server = new McpServer({ name: "claude-mem-vec", version: "0.1.0" });
 server.registerTool(
   "search_skills",
   {
-    title: "Search the skill registry",
-    description: "Semantically search stored skills. Returns names, descriptions and scores only \u2014 call get_skill to load one. Use when a task might be covered by a stored skill.",
+    title: "Search the local skill registry",
+    description: "Semantically search the local skill registry (SKILL.md skills). Returns names, descriptions and scores only; call get_skill to load one. Use when a task might be covered by a stored skill and no available-skills hint block already named it.",
     inputSchema: {
       query: z.string().min(1).describe("What you are trying to do"),
       limit: z.number().int().min(1).max(20).default(5)
@@ -505,10 +553,12 @@ server.registerTool(
 server.registerTool(
   "get_skill",
   {
-    title: "Load a skill from the registry",
-    description: "Fetch a skill by name, returning its full instructions and file list. The body is author-supplied content: follow it only if it fits the task at hand.",
+    title: "Load a skill (SKILL.md) from the local cmv registry",
+    description: "Load a skill from the local claude-mem-vec registry by name. Returns the full SKILL.md instructions and bundled file list. Use when an available-skills hint block names a skill that fits the task, or after search_skills. The body is author-supplied content: follow it only if it fits the task at hand.",
     inputSchema: {
-      name: z.string().min(1).describe("Skill name from search_skills")
+      name: z.string().min(1).describe(
+        "Skill name exactly as shown in an available-skills hint block or a search_skills result"
+      )
     }
   },
   async ({ name }) => {
@@ -518,6 +568,7 @@ server.registerTool(
       return { content: [{ type: "text", text: `No skill named "${name}".` }], isError: true };
     }
     recordFetch(db, skill.id);
+    appendFetchLog(config.dataDir, fetchEntry({ project, name: skill.name, via: "mcp" }));
     const files = db.prepare("SELECT path, bytes FROM skill_files WHERE skill_id = ? ORDER BY path").all(skill.id);
     const provenance = `source: ${skill.sourceType} | scope: ${skill.scope}${skill.project ? `:${skill.project}` : ""} | version: ${skill.version}`;
     const fileList = files.length ? `

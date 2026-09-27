@@ -7,7 +7,7 @@
  * defect claude-mem had to repair in its schema v46.
  */
 
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 
 /** Fixed by the embedding model (all-MiniLM-L6-v2). Changing it invalidates every stored vector. */
 export const EMBEDDING_DIM = 384;
@@ -199,4 +199,26 @@ CREATE VIRTUAL TABLE IF NOT EXISTS skills_vec USING vec0(
   embedding FLOAT[${EMBEDDING_DIM}] distance_metric=cosine);
 `;
 
-export const MIGRATIONS: readonly string[] = [V1];
+/**
+ * A skill is indexed by several vectors rather than one — the whole description plus
+ * each of its sentences — so `skills_vec` gains a chunk rowid and carries skill_id and
+ * chunk_index as metadata columns. See skills/chunks.ts for why.
+ *
+ * chunk_index 0 is always the whole description. The gate reads only that one; ranking
+ * reads them all. Keeping the distinction in the index rather than in the caller is
+ * what stops the two from drifting apart.
+ *
+ * The old vectors cannot be migrated: they are means over whole descriptions, which is
+ * exactly the thing being replaced. The table is recreated empty and `cmv doctor`
+ * reports the gap until `cmv reindex` refills it.
+ */
+const V2 = `
+DROP TABLE IF EXISTS skills_vec;
+CREATE VIRTUAL TABLE skills_vec USING vec0(
+  chunk_id INTEGER PRIMARY KEY,
+  skill_id INTEGER,
+  chunk_index INTEGER,
+  embedding FLOAT[${EMBEDDING_DIM}] distance_metric=cosine);
+`;
+
+export const MIGRATIONS: readonly string[] = [V1, V2];

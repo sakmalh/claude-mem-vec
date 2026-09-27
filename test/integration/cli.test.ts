@@ -117,3 +117,51 @@ test('listing an empty registry says so', () =>
     assert.equal(r.code, 0);
     assert.match(r.stdout, /registry is empty/);
   }));
+
+test('a boolean flag does not swallow the following argument', () =>
+  withDir(async (dir) => {
+    // `push --untrusted <dir>` used to bind <dir> as the flag's value: the directory
+    // vanished from the push and the flag arrived as a string, so it never took effect.
+    const skill = join(dir, 'src', 'alpha');
+    mkdirSync(skill, { recursive: true });
+    writeFileSync(join(skill, 'SKILL.md'), '---\nname: alpha\ndescription: Does alpha things.\n---\n\nBody.\n');
+
+    const push = await cmv(dir, 'skills', 'push', '--untrusted', skill);
+    assert.equal(push.code, 0, push.stderr);
+    assert.match(push.stdout, /created\s+alpha/, 'the directory after a boolean flag must still be pushed');
+
+    const show = await cmv(dir, 'skills', 'show', 'alpha');
+    assert.match(show.stdout, /\[imported\]/, '--untrusted must reach the stored row');
+  }));
+
+// Conversion is measured from when load logging began. Before that there is nothing
+// to divide by, and printing a rate anyway is how one load once read as "2 of 165".
+test('cmv log says conversion is not measurable until load logging has started', () =>
+  withDir(async (dir) => {
+    writeFileSync(join(dir, 'hints.jsonl'), JSON.stringify({
+      at: '2026-08-22T10:00:00.000Z', project: 'p', prompt: 'make slides', nearest: 0.4,
+      threshold: 0.66, fired: true, hinted: ['pptx'], nearMisses: [],
+    }) + '\n');
+    const r = await cmv(dir, 'log');
+    assert.equal(r.code, 0, r.stderr);
+    assert.match(r.stdout, /injected: pptx/);
+    assert.match(r.stdout, /load logging has not started yet/);
+    assert.doesNotMatch(r.stdout, /shortlists led to a load/);
+  }));
+
+/**
+ * The picker in commands/pick.md shells out to this and parses stdout, so two things
+ * have to hold: --json must be a *boolean* flag, or `why --json "<prompt>"` eats the
+ * prompt as its value and the command fails on a missing argument; and the skip path
+ * must still answer in JSON rather than prose. Both are checked on a prompt skipPrompt
+ * rejects, which returns before the backend or the model is touched.
+ */
+test('skills why --json answers in JSON and keeps the prompt positional', () =>
+  withDir(async (dir) => {
+    const r = await cmv(dir, 'skills', 'why', '--json', 'test');
+    assert.equal(r.code, 0, `--json swallowed the prompt: ${r.stderr}`);
+    const parsed = JSON.parse(r.stdout) as { skipped: boolean; hints: unknown[] };
+    assert.equal(parsed.skipped, true, 'a single word should read as skipped');
+    assert.deepEqual(parsed.hints, []);
+    assert.doesNotMatch(r.stdout, /prompt: /, 'human preamble leaked into the JSON');
+  }));

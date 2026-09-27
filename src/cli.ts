@@ -7,8 +7,13 @@ import { LocalEmbeddingProvider } from './embed/local.ts';
 import { readSkillDir } from './skills/read.ts';
 import { SkillBodyChangedError, type Scope } from './skills/registry.ts';
 import { materializeSkill } from './skills/materialize.ts';
-import { findHints } from './skills/hints.ts';
-import { readHintLog, logPath } from './skills/hint-log.ts';
+import { decideHints, maxDistanceFor } from './skills/hints.ts';
+import { skillChunks } from './skills/chunks.ts';
+import {
+  readHintLog, logPath, hubShares, hubWeightsFromLog, conversion, readFetchLog, HUB_MIN_SAMPLE,
+  appendFetchLog, fetchEntry, fetchLogPath, FETCH_LOG_SINCE_KEY, type FetchVia,
+} from './skills/hint-log.ts';
+import { skipPrompt } from './skills/prompt-filter.ts';
 import { openBackend } from './storage/index.ts';
 import type { StorageBackend } from './storage/backend.ts';
 import { readToken } from './worker/token.ts';
@@ -22,6 +27,13 @@ const embedder = new LocalEmbeddingProvider();
 
 interface Flags { [k: string]: string | boolean }
 
+/**
+ * Flags that never take a value. Declared, because otherwise `push --force dir`
+ * consumes `dir` as the flag's argument: the directory silently vanishes from the
+ * push and the flag reads as a string rather than `true`, so it never takes effect.
+ */
+const BOOLEAN_FLAGS = new Set(['force', 'untrusted', 'version', 'help', 'json']);
+
 function parseArgs(argv: readonly string[]): { positional: string[]; flags: Flags } {
   const positional: string[] = [];
   const flags: Flags = {};
@@ -29,9 +41,11 @@ function parseArgs(argv: readonly string[]): { positional: string[]; flags: Flag
     const a = argv[i]!;
     if (!a.startsWith('--')) { positional.push(a); continue; }
     const eq = a.indexOf('=');
-    if (eq !== -1) flags[a.slice(2, eq)] = a.slice(eq + 1);
-    else if (argv[i + 1] && !argv[i + 1]!.startsWith('--')) flags[a.slice(2)] = argv[++i]!;
-    else flags[a.slice(2)] = true;
+    const name = eq !== -1 ? a.slice(2, eq) : a.slice(2);
+    if (eq !== -1) flags[name] = a.slice(eq + 1);
+    else if (BOOLEAN_FLAGS.has(name)) flags[name] = true;
+    else if (argv[i + 1] && !argv[i + 1]!.startsWith('--')) flags[name] = argv[++i]!;
+    else flags[name] = true;
   }
   return { positional, flags };
 }
@@ -44,14 +58,16 @@ const VERSION = '0.1.0';
 const USAGE = `cmv — claude-mem-vec v${VERSION}
 
   skills push <dir...>     Add or update skills (--scope project --project X --tags a,b --force)
+                           --untrusted marks them as third-party in hints and listings
   skills list              List registered skills (--scope --project)
   skills show <name>       Show one skill
   skills search <query>    Search the registry
-  skills why <prompt>      Explain which skills would be hinted, and why
+  skills why <prompt>      Explain which skills would be hinted, and why (--json)
   skills pull <name> [dir] Write a skill to .claude/skills/<name>/
   skills rm <name>
   skills enable|disable <name>
   skills stats             Fetch counts per skill
+  skills hubs              Skills that get shortlisted on everything, and their rank weight
   skills dupes             Find skills that say the same thing under different names
   skills diff <name> <dir> Show what pushing <dir> would change (review before --force)
   reindex                  Re-embed every skill with the current model
@@ -92,18 +108,17 @@ async function cmdPush(dirs: string[], flags: Flags): Promise<void> {
   for (const dir of targets) {
     try {
       const src = readSkillDir(dir);
-      const vector = (await embedder.embed([`${src.frontmatter.name}\n${src.frontmatter.description}`]))[0];
-      if (!vector) throw new Error(`embedding provider returned no vector for ${src.frontmatter.name}`);
-
       const res = await backend.upsertSkill({
         source: src,
-        vector,
-        embeddingModel: embedder.model,
+        embedder,
         scope,
         project,
         tags: tags ?? src.frontmatter.tags,
         origin: dir,
-        sourceType: 'local',
+        // Skills fetched from a third-party catalogue are marked so the hint block
+        // can label them: their descriptions are strangers' text rendered next to
+        // system content, and `local` claims a provenance a clone does not have.
+        sourceType: flags['untrusted'] === true ? 'imported' : 'local',
         force: flags['force'] === true,
       });
       const shadow = res.shadowsGlobal ? '  [shadows a global skill]' : '';
@@ -112,7 +127,11 @@ async function cmdPush(dirs: string[], flags: Flags): Promise<void> {
       // Reported after the push, not before: duplicates are worth knowing about but
       // are never a reason to refuse a legitimate fork or variant.
       if (res.status !== 'unchanged') {
-        const dupes = await findDuplicates(backend, src, vector);
+        // The whole-description chunk, which is what duplicate detection compares.
+        const [vector] = await embedder.embed(
+          skillChunks(src.frontmatter.name, src.frontmatter.description).slice(0, 1),
+        );
+        const dupes = vector ? await findDuplicates(backend, src, vector) : [];
         if (dupes.length > 0) console.error(formatDuplicateWarning(res.name, dupes));
       }
     } catch (err) {
@@ -142,9 +161,11 @@ async function cmdReindex(): Promise<void> {
   if (skills.length === 0) { console.log('registry is empty — nothing to reindex'); return; }
 
   console.log(`re-embedding ${skills.length} skills with ${embedder.model}`);
-  const vectors = await embedder.embed(skills.map((k) => `${k.name}\n${k.description}`));
-  for (const [i, skill] of skills.entries()) {
-    await backend.replaceVector(skill.id, vectors[i]!, embedder.model);
+  // Chunked per skill, so this is a loop rather than one flat batch: the chunk count
+  // varies with how many sentences a description has.
+  for (const skill of skills) {
+    const vectors = await embedder.embed(skillChunks(skill.name, skill.description));
+    await backend.replaceVectors(skill.id, vectors, embedder.model);
   }
   console.log(`reindexed ${skills.length} skills`);
   await backend.close();
@@ -157,7 +178,7 @@ async function cmdReindex(): Promise<void> {
  * no way to tell "no skill was relevant" from "a skill was offered and ignored" —
  * and no way to see the near-misses that argue for moving the threshold.
  */
-function cmdLog(args: string[]): void {
+async function cmdLog(args: string[]): Promise<void> {
   const limit = Math.min(Math.max(Number(args[0]) || 20, 1), 500);
   const entries = readHintLog(config.dataDir, limit);
 
@@ -176,11 +197,72 @@ function cmdLog(args: string[]): void {
       console.log(`    injected: ${e.hinted.join(', ')}`);
     } else if (e.nearMisses.length > 0) {
       const near = e.nearMisses.map((m) => `${m.name} ${m.distance.toFixed(3)}`).join(', ');
-      console.log(`    nearest (gate ${e.threshold}): ${near}`);
+      console.log(`    nearest (gate ${e.threshold.toFixed(3)}): ${near}`);
     }
   }
   const fired = entries.filter((e) => e.fired).length;
   console.log(`\n${fired} of ${entries.length} prompts got a hint  ·  ${logPath(config.dataDir)}`);
+
+  // The whole log, not the window shown: conversion is a rate, and a rate over the
+  // last twenty prompts is mostly zero by accident. But only from the moment loads
+  // started being recorded — shortlists before that have nothing to match against.
+  // (An earlier version folded in each skill's last_fetched_at from the database to
+  // cover that era; it dated one load per skill into a period with no load log, and
+  // its duplicate check compared timestamps taken by two separate clock reads, so it
+  // would have double-counted every real load. cmv skills stats keeps the lifetime view.)
+  const backend = await open();
+  const since = await backend.getMeta(FETCH_LOG_SINCE_KEY);
+  await backend.close();
+  if (since === null) {
+    console.log('conversion: load logging has not started yet, so the rate is not measurable');
+    console.log('  (it starts the first time the MCP server, the Skill-tool hook, skills pull or skills show runs on this build)');
+    return;
+  }
+  const c = conversion(readHintLog(config.dataDir, 100_000), readFetchLog(config.dataDir), { since });
+  const pct = (n: number, d: number): string => (d === 0 ? 'n/a' : `${((n / d) * 100).toFixed(1)}%`);
+  const byVia = ['mcp', 'skill', 'pull', 'show'].map((v) => `${v} ${c.byVia[v] ?? 0}`).join(', ');
+  console.log(`conversion since ${since.slice(0, 16).replace('T', ' ')} (when load logging began):`);
+  console.log(`  ${c.shortlists} shortlists  ·  ${c.loads} loads (${byVia})  ·  ${fetchLogPath(config.dataDir)}`);
+  console.log(`  ${c.hintedFirst} of ${c.loads} loads were hinted first (${pct(c.hintedFirst, c.loads)})`);
+  console.log(`  ${c.converted} of ${c.shortlists} shortlists were followed by a load they named within 30 min (${pct(c.converted, c.shortlists)})`);
+  if (c.hintedFirst > 0) {
+    console.log(`  project matched on ${c.projectMatched} of ${c.hintedFirst} credited loads`);
+  }
+}
+
+/**
+ * A body leaving the registry is a load, whichever door it went through. Written
+ * to the same log the MCP server writes, so `cmv log` sees all of them.
+ */
+async function noteFetch(backend: StorageBackend, skillId: number, name: string, via: FetchVia): Promise<void> {
+  const at = new Date().toISOString();
+  await backend.setMetaIfAbsent(FETCH_LOG_SINCE_KEY, at);
+  // `show` is a person reading at the terminal, not Claude loading — stats stays
+  // "which skills Claude actually loaded".
+  if (via !== 'show') await backend.recordFetch(skillId);
+  appendFetchLog(config.dataDir, fetchEntry({ project: projectFromCwd(process.cwd()), name, via }));
+}
+
+/**
+ * The skills that fire on everything. A description about Claude, agents or plans
+ * is near every prompt in a Claude Code session, and the log makes that visible: a
+ * skill in half the shortlists is not telling you anything about this prompt.
+ */
+function cmdHubs(): void {
+  const entries = readHintLog(config.dataDir, 100_000);
+  const shares = hubShares(entries);
+  const fired = entries.filter((e) => !e.prompt.startsWith('[tool:') && e.fired).length;
+  if (shares.length === 0) { console.log('no fired shortlists in the log yet'); return; }
+
+  console.log(`over ${fired} fired shortlists${fired < HUB_MIN_SAMPLE ? ` (weights apply from ${HUB_MIN_SAMPLE})` : ''}:\n`);
+  console.log(`  ${'skill'.padEnd(36)} ${'fires'.padStart(5)}  ${'share'.padStart(5)}  weight`);
+  for (const s of shares.slice(0, 25)) {
+    console.log(
+      `  ${s.name.padEnd(36)} ${String(s.fires).padStart(5)}  ${(s.share * 100).toFixed(0).padStart(4)}%  ${s.weight.toFixed(2)}`,
+    );
+  }
+  console.log('\nweight multiplies the fused rank score; 1.00 is no change. CMV_HUB_DEMOTE=off disables it.');
+  console.log('a skill you never want offered: cmv skills disable <name>');
 }
 
 async function cmdDoctor(): Promise<void> {
@@ -223,7 +305,13 @@ async function cmdDoctor(): Promise<void> {
         headers: { 'x-cmv-token': token },
         signal: AbortSignal.timeout(3000),
       });
-      line(res.ok, 'worker', res.ok ? `responding on ${config.workerPort}` : `HTTP ${res.status}`);
+      // A worker serving an older build answers every hook from code that is no
+      // longer on disk, which looks like nothing being wrong at all.
+      const health = res.ok ? ((await res.json()) as { stale?: boolean }) : null;
+      const note = health?.stale === true
+        ? `responding on ${config.workerPort} — running an older build, retires on its next request`
+        : `responding on ${config.workerPort}`;
+      line(res.ok, 'worker', res.ok ? note : `HTTP ${res.status}`);
     } catch {
       // A stale token with no listener is the signature of a crashed worker.
       line(false, 'worker', `not responding on ${config.workerPort} (restarts on next prompt)`);
@@ -252,23 +340,66 @@ async function cmdImport(flags: Flags): Promise<void> {
   );
 }
 
-async function cmdWhy(prompt: string): Promise<void> {
+async function cmdWhy(prompt: string, json = false): Promise<void> {
   if (!prompt.trim()) throw new Error('usage: cmv skills why "<prompt>"');
+  if (!json) console.log(`prompt: ${JSON.stringify(prompt)}\n`);
+  if (skipPrompt(prompt)) {
+    if (json) { console.log(JSON.stringify({ skipped: true, hints: [] })); return; }
+    console.log('  a single word, or machine output (a system tag, a log line, a traceback) — the hook skips it');
+    return;
+  }
   const backend = await open();
-  const hints = await findHints(backend, embedder, prompt, {
+  const weights = config.hubDemote ? hubWeightsFromLog(config.dataDir) : new Map<string, number>();
+  const decision = await decideHints(backend, embedder, prompt, {
     project: projectFromCwd(process.cwd()),
+    maxDistance: config.hintMaxDistance,
+    hubWeights: weights,
+    margin: config.hintMargin,
+    // The worker passes config.hintLimit (worker/server.ts); this omitted it and fell
+    // back to DEFAULT_HINT_LIMIT, so `why` reported 8 entries while the hook injected
+    // CMV_SKILL_HINT_LIMIT of them. A command whose whole job is "explain what would
+    // be hinted" has to read the same knobs the hinting path reads.
+    limit: config.hintLimit,
   });
-  console.log(`prompt: ${JSON.stringify(prompt)}\n`);
+  const hints = decision.hints;
+  const skillCount = await backend.enabledSkillCount();
+  const gate = config.hintMaxDistance ?? maxDistanceFor(skillCount);
+
+  // --json exists so a caller can offer the *gated* list rather than a raw search.
+  // search_skills has no gate and no margin: it returns whatever limit it is given,
+  // so a picker built on it presents eight options with two real ones. This is the
+  // same decideHints the hook runs, descriptions included, in one call.
+  if (json) {
+    console.log(JSON.stringify({
+      skipped: false,
+      gate,
+      cutoff: decision.cutoff,
+      nearest: decision.nearest,
+      hints: hints.map((h) => ({
+        name: h.name,
+        description: h.description,
+        distance: h.distance,
+        score: h.score,
+        untrusted: h.untrusted,
+        shadowsGlobal: h.shadowsGlobal,
+      })),
+    }));
+    await backend.close();
+    return;
+  }
+
   if (hints.length === 0) {
     console.log('  no skills pass the relevance gate — nothing would be injected');
   } else {
-    // The gate is one decision for the whole prompt (nearest vector distance);
-    // ranking within it is BM25. Printing the gate distance per row would repeat
-    // the same number and imply a per-skill measurement that does not exist.
-    console.log(`  gate: nearest distance ${hints[0]?.distance?.toFixed(4) ?? 'n/a'} <= ${config.hintMaxDistance}`);
-    console.log('  would inject, ranked by BM25:');
+    console.log(`  gate: ${gate.toFixed(4)} at ${skillCount} skills; each entry below passes it on its own`);
+    if (decision.cutoff < gate) {
+      console.log(`  cutoff: ${decision.cutoff.toFixed(4)} — nearest ${decision.nearest?.toFixed(4)} + margin ${config.hintMargin}; entries must be within reach of the leader, not merely under the gate`);
+    }
+    console.log('  would inject, ranked by RRF over both arms (× hub weight):');
     for (const h of hints) {
-      console.log(`    ${h.name.padEnd(20)} score=${h.score.toFixed(4)}`);
+      const w = weights.get(h.name);
+      const weighted = w === undefined ? '' : `  ×${w.toFixed(2)}`;
+      console.log(`    ${h.name.padEnd(28)} distance=${h.distance?.toFixed(4) ?? 'n/a'}  score=${h.score.toFixed(4)}${weighted}`);
     }
   }
   // The rejected tail is what makes the threshold tunable, so show it.
@@ -277,7 +408,7 @@ async function cmdWhy(prompt: string): Promise<void> {
     console.log('\n  nearest by vector distance (what the gate reads):');
     for (const hit of (await backend.vectorSkillRank(v, 6))) {
       const skill = await backend.getSkillById(hit.id);
-      const mark = (hit.distance ?? 1) <= config.hintMaxDistance ? '+' : '-';
+      const mark = (hit.distance ?? 1) <= gate ? '+' : '-';
       console.log(`   ${mark} ${(skill?.name ?? '?').padEnd(20)} distance=${hit.distance?.toFixed(4) ?? 'n/a'}`);
     }
   }
@@ -295,7 +426,7 @@ async function main(): Promise<void> {
     console.log(USAGE);
     return;
   }
-  if (group === 'log') { cmdLog(rest.length ? rest : positional.slice(1)); return; }
+  if (group === 'log') return cmdLog(rest.length ? rest : positional.slice(1));
   if (group === 'doctor') return cmdDoctor();
   if (group === 'reindex') return cmdReindex();
   if (group === 'import') return cmdImport(flags);
@@ -308,7 +439,8 @@ async function main(): Promise<void> {
 
   switch (sub) {
     case 'push': return cmdPush(rest, flags);
-    case 'why': return cmdWhy(rest.join(' '));
+    case 'why': return cmdWhy(rest.join(' '), flags['json'] === true);
+    case 'hubs': return cmdHubs();
 
     case 'list': {
       const backend = await open();
@@ -337,6 +469,7 @@ async function main(): Promise<void> {
       console.log(`${skill.name}  v${skill.version}  ${skill.scope}${skill.project ? `:${skill.project}` : ''}  [${skill.sourceType}]`);
       console.log(`tags: ${skill.tags.join(', ') || '—'}\nchecksum: ${skill.checksum.slice(0, 16)}\n`);
       console.log(skill.body);
+      await noteFetch(backend, skill.id, skill.name, 'show');
       await backend.close();
       return;
     }
@@ -362,6 +495,9 @@ async function main(): Promise<void> {
       if (!skill) { console.error(`no skill named ${name}`); process.exitCode = 1; await backend.close(); return; }
       const dest = rest[1] ?? join(process.cwd(), '.claude', 'skills', skill.name);
       for (const f of await materializeSkill(backend, skill.id, dest)) console.log(`wrote ${f}`);
+      // A pull is a load: get_skill's own output tells the model to run it for the
+      // bundled files, and the materialized copy becomes a native Skill from here on.
+      await noteFetch(backend, skill.id, skill.name, 'pull');
       await backend.close();
       return;
     }

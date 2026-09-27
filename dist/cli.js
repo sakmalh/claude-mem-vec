@@ -18,21 +18,30 @@ function sanitizeForInjection(raw, maxLength = 200) {
 }
 
 // src/skills/hints.ts
-var DEFAULT_MAX_DISTANCE = 0.78;
-var DEFAULT_HINT_LIMIT = 3;
-async function findHints(backend, embedder2, prompt, opts = {}) {
-  return (await decideHints(backend, embedder2, prompt, opts)).hints;
+var CALIBRATED_MAX_DISTANCE = 0.78;
+var CALIBRATED_AT_SKILLS = 19;
+var DISTANCE_PER_DECADE = 0.12;
+var MIN_MAX_DISTANCE = 0.45;
+var MAX_MAX_DISTANCE = 0.85;
+function maxDistanceFor(skillCount) {
+  if (skillCount <= 0) return CALIBRATED_MAX_DISTANCE;
+  const decades = Math.log10(skillCount / CALIBRATED_AT_SKILLS);
+  const scaled = CALIBRATED_MAX_DISTANCE - DISTANCE_PER_DECADE * decades;
+  return Math.min(MAX_MAX_DISTANCE, Math.max(MIN_MAX_DISTANCE, scaled));
 }
+var DEFAULT_HINT_LIMIT = 8;
+var DEFAULT_ACTIVITY_HINT_LIMIT = 1;
+var DEFAULT_HINT_MARGIN = 0.25;
 async function decideHints(backend, embedder2, prompt, opts = {}) {
   const limit = Math.min(opts.limit ?? DEFAULT_HINT_LIMIT, 10);
-  const maxDistance = opts.maxDistance ?? DEFAULT_MAX_DISTANCE;
+  const maxDistance = opts.maxDistance ?? maxDistanceFor(await backend.enabledSkillCount());
   let vector = null;
   try {
     vector = (await embedder2.embed([prompt]))[0] ?? null;
   } catch {
     vector = null;
   }
-  if (!vector) return { hints: [], nearest: null, threshold: maxDistance, nearMisses: [] };
+  if (!vector) return { hints: [], nearest: null, threshold: maxDistance, cutoff: maxDistance, nearMisses: [] };
   const nearest = await backend.nearestSkillDistance(vector);
   if (nearest === null || nearest > maxDistance) {
     const near = await backend.vectorSkillRank(vector, 3);
@@ -41,30 +50,35 @@ async function decideHints(backend, embedder2, prompt, opts = {}) {
       const skill = await backend.getSkillById(hit.id);
       if (skill && hit.distance !== null) nearMisses.push({ name: skill.name, distance: hit.distance });
     }
-    return { hints: [], nearest, threshold: maxDistance, nearMisses };
+    return { hints: [], nearest, threshold: maxDistance, cutoff: maxDistance, nearMisses };
   }
-  const lexical = await backend.lexicalSkillRank(prompt, limit * 4);
-  const candidates = lexical.length > 0 ? lexical : await backend.vectorSkillRank(vector, limit * 4);
+  const candidates = await backend.fusedSkillRank(prompt, vector, limit * 4);
   const globalNames = new Set((await backend.listSkills({ scope: "global" })).map((s) => s.name));
+  const entryGate = opts.entryGate ?? true;
+  const cutoff = Math.min(maxDistance, nearest + (opts.margin ?? DEFAULT_HINT_MARGIN));
+  const passes = (c) => !entryGate || c.distance !== null && c.distance <= cutoff;
+  const weights = opts.hubWeights;
   const seen = /* @__PURE__ */ new Set();
-  const hints = [];
+  const ranked = [];
   for (const c of candidates) {
+    if (!passes(c)) continue;
     const skill = await backend.getSkillById(c.id);
     if (!skill || !skill.enabled) continue;
     if (seen.has(skill.name)) continue;
     if (skill.scope === "project" && skill.project !== (opts.project ?? null)) continue;
     seen.add(skill.name);
-    hints.push({
-      name: sanitizeForInjection(skill.name, 64),
-      description: sanitizeForInjection(skill.description, 200),
-      score: c.score,
-      distance: c.distance ?? nearest,
-      shadowsGlobal: skill.scope === "project" && globalNames.has(skill.name),
-      untrusted: skill.sourceType !== "local"
-    });
-    if (hints.length >= limit) break;
+    ranked.push({ skill, c, score: c.score * (weights?.get(skill.name) ?? 1) });
   }
-  return { hints, nearest, threshold: maxDistance, nearMisses: [] };
+  ranked.sort((a, b) => b.score - a.score);
+  const hints = ranked.slice(0, limit).map(({ skill, c, score }) => ({
+    name: sanitizeForInjection(skill.name, 64),
+    description: sanitizeForInjection(skill.description, 200),
+    score,
+    distance: c.distance ?? nearest,
+    shadowsGlobal: skill.scope === "project" && globalNames.has(skill.name),
+    untrusted: skill.sourceType !== "local"
+  }));
+  return { hints, nearest, threshold: maxDistance, cutoff, nearMisses: [] };
 }
 
 // src/config.ts
@@ -94,9 +108,16 @@ function loadConfig(env = process.env) {
     skipTools: list(env["CMV_SKIP_TOOLS"], DEFAULT_SKIP_TOOLS),
     contextObservations: int(env["CMV_CONTEXT_OBSERVATIONS"], 30),
     hintLimit: int(env["CMV_SKILL_HINT_LIMIT"], DEFAULT_HINT_LIMIT),
-    hintMaxDistance: Number(env["CMV_SKILL_HINT_THRESHOLD"] ?? DEFAULT_MAX_DISTANCE),
+    hintMaxDistance: env["CMV_SKILL_HINT_THRESHOLD"] === void 0 ? void 0 : Number(env["CMV_SKILL_HINT_THRESHOLD"]),
+    hintMargin: env["CMV_SKILL_HINT_MARGIN"] === void 0 ? DEFAULT_HINT_MARGIN : int(env["CMV_SKILL_HINT_MARGIN"], DEFAULT_HINT_MARGIN),
+    // 0 disables mid-turn hinting entirely, which is the escape hatch for anyone who
+    // finds any interruption worse than a missed skill.
+    activityHintBudget: Number(env["CMV_ACTIVITY_HINT_BUDGET"] ?? 3),
+    activityHintLimit: Number(env["CMV_ACTIVITY_HINT_LIMIT"] ?? DEFAULT_ACTIVITY_HINT_LIMIT),
     excludedProjects: list(env["CMV_EXCLUDED_PROJECTS"], []),
-    hintLog: (env["CMV_HINT_LOG"] ?? "on").toLowerCase() !== "off"
+    hintLog: (env["CMV_HINT_LOG"] ?? "on").toLowerCase() !== "off",
+    hubDemote: (env["CMV_HUB_DEMOTE"] ?? "on").toLowerCase() !== "off",
+    hintShow: ["1", "on", "true"].includes((env["CMV_HINT_SHOW"] ?? "").toLowerCase())
   };
 }
 var projectFromCwd = (cwd) => cwd.split(/[\\/]/).filter(Boolean).pop() ?? "unknown";
@@ -294,7 +315,7 @@ import { dirname } from "node:path";
 import * as sqliteVec from "sqlite-vec";
 
 // src/db/schema.ts
-var SCHEMA_VERSION = 1;
+var SCHEMA_VERSION = 2;
 var EMBEDDING_DIM2 = 384;
 var V1 = `
 CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
@@ -479,7 +500,15 @@ CREATE VIRTUAL TABLE IF NOT EXISTS skills_vec USING vec0(
   skill_id INTEGER PRIMARY KEY,
   embedding FLOAT[${EMBEDDING_DIM2}] distance_metric=cosine);
 `;
-var MIGRATIONS = [V1];
+var V2 = `
+DROP TABLE IF EXISTS skills_vec;
+CREATE VIRTUAL TABLE skills_vec USING vec0(
+  chunk_id INTEGER PRIMARY KEY,
+  skill_id INTEGER,
+  chunk_index INTEGER,
+  embedding FLOAT[${EMBEDDING_DIM2}] distance_metric=cosine);
+`;
+var MIGRATIONS = [V1, V2];
 
 // src/db/open.ts
 var rowid = (n) => BigInt(n);
@@ -559,6 +588,24 @@ function assertEmbeddingModel(db, model) {
   }
 }
 
+// src/skills/chunks.ts
+var MAX_SKILL_CHUNKS = 8;
+var CHUNK_ID_STRIDE = 16;
+var MIN_CHUNK_CHARS = 12;
+var MAX_CHUNK_CHARS = 400;
+function skillChunks(name, description) {
+  const whole = `${name}
+${description}`;
+  const sentences = description.split(/(?<=[.!?])\s+|;\s+/).map((s) => s.trim()).filter((s) => s.length >= MIN_CHUNK_CHARS).map((s) => `${name}. ${s}`.slice(0, MAX_CHUNK_CHARS));
+  const out = [];
+  for (const c of [whole, ...sentences]) {
+    if (!out.includes(c)) out.push(c);
+    if (out.length >= MAX_SKILL_CHUNKS) break;
+  }
+  return out;
+}
+var chunkRowid = (skillId, index) => BigInt(skillId) * BigInt(CHUNK_ID_STRIDE) + BigInt(index);
+
 // src/skills/registry.ts
 var SkillBodyChangedError = class extends Error {
   name = "SkillBodyChangedError";
@@ -570,8 +617,7 @@ var SkillBodyChangedError = class extends Error {
     this.skill = skill;
   }
 };
-var embeddingTextFor = (name, description) => `${name}
-${description}`;
+var embeddingTextsFor = (name, description) => skillChunks(name, description);
 var skillChecksum = (src) => {
   const h = createHash("sha256").update(src.body);
   for (const f of src.files) h.update(f.path).update(f.content);
@@ -603,8 +649,11 @@ async function pushSkill(db, embedder2, src, opts = {}) {
   if (existing && existing.body !== src.body && !opts.force) {
     throw new SkillBodyChangedError(name);
   }
-  const vector = (await embedder2.embed([embeddingTextFor(name, description)]))[0];
-  if (!vector) throw new Error(`Embedding provider returned no vector for skill "${name}"`);
+  const chunks = embeddingTextsFor(name, description);
+  const vectors = await embedder2.embed(chunks);
+  if (vectors.length !== chunks.length || vectors.some((v) => !v)) {
+    throw new Error(`Embedding provider returned no vector for skill "${name}"`);
+  }
   const version = existing ? Number(existing.version) + 1 : 1;
   const result = transaction(db, () => {
     let id;
@@ -657,13 +706,17 @@ async function pushSkill(db, embedder2, src, opts = {}) {
     ).run(id, version - LIMITS.retainedVersions);
     db.prepare("DELETE FROM skill_files WHERE skill_id=?").run(id);
     const insFile = db.prepare(
-      "INSERT INTO skill_files(skill_id,path,content,encoding,bytes) VALUES (?,?,?,?,?)"
+      `INSERT INTO skill_files(skill_id,path,content,encoding,bytes)
+       VALUES (?,?,COALESCE(?, X''),?,?)`
     );
     for (const f of src.files) {
       insFile.run(id, f.path, f.content, f.encoding, f.content.byteLength);
     }
     db.prepare("DELETE FROM skills_vec WHERE skill_id = ?").run(rowid(id));
-    db.prepare("INSERT INTO skills_vec(skill_id, embedding) VALUES (?,?)").run(rowid(id), vector);
+    const insVec = db.prepare(
+      "INSERT INTO skills_vec(chunk_id, skill_id, chunk_index, embedding) VALUES (?,?,?,?)"
+    );
+    vectors.forEach((v, i) => insVec.run(chunkRowid(id, i), rowid(id), rowid(i), v));
     return id;
   });
   const shadowsGlobal = scope === "project" && db.prepare(`SELECT 1 FROM skills WHERE name=? AND scope='global'`).get(name) !== void 0;
@@ -730,6 +783,13 @@ function recordFetch(db, id) {
     "UPDATE skills SET fetched_count = fetched_count + 1, last_fetched_at = ? WHERE id = ?"
   ).run((/* @__PURE__ */ new Date()).toISOString(), id);
 }
+function getMeta(db, key) {
+  const row = db.prepare("SELECT v FROM meta WHERE k = ?").get(key);
+  return row?.v ?? null;
+}
+function setMetaIfAbsent(db, key, value) {
+  db.prepare("INSERT OR IGNORE INTO meta(k, v) VALUES (?, ?)").run(key, value);
+}
 
 // src/skills/materialize.ts
 import { mkdirSync as mkdirSync2, writeFileSync } from "node:fs";
@@ -756,8 +816,7 @@ import { appendFileSync, existsSync, readFileSync as readFileSync2, renameSync, 
 import { join as join3 } from "node:path";
 var MAX_BYTES = 2 * 1024 * 1024;
 var logPath = (dataDir) => join3(dataDir, "hints.jsonl");
-function readHintLog(dataDir, limit = 20) {
-  const path = logPath(dataDir);
+function readJsonl(path) {
   if (!existsSync(path)) return [];
   const out = [];
   for (const line of readFileSync2(path, "utf8").split("\n")) {
@@ -768,8 +827,100 @@ function readHintLog(dataDir, limit = 20) {
       continue;
     }
   }
-  return out.slice(-limit).reverse();
+  return out;
 }
+function readHintLog(dataDir, limit = 20) {
+  return readJsonl(logPath(dataDir)).slice(-limit).reverse();
+}
+var isPromptEntry = (e) => !e.prompt.startsWith("[tool:");
+var HUB_MIN_SAMPLE = 30;
+var HUB_FLOOR = 0.1;
+function hubShares(entries) {
+  const fired = entries.filter((e) => isPromptEntry(e) && e.fired);
+  const counts = /* @__PURE__ */ new Map();
+  for (const e of fired) for (const name of e.hinted) counts.set(name, (counts.get(name) ?? 0) + 1);
+  const total = fired.length;
+  return [...counts].map(([name, fires]) => {
+    const share = fires / total;
+    const weight = total < HUB_MIN_SAMPLE ? 1 : Math.max(HUB_FLOOR, 1 - share);
+    return { name, fires, share, weight };
+  }).sort((a, b) => b.fires - a.fires || a.name.localeCompare(b.name));
+}
+function hubWeights(entries) {
+  return new Map(hubShares(entries).filter((h) => h.weight < 1).map((h) => [h.name, h.weight]));
+}
+function hubWeightsFromLog(dataDir) {
+  return hubWeights(readJsonl(logPath(dataDir)));
+}
+var fetchLogPath = (dataDir) => join3(dataDir, "fetches.jsonl");
+var FETCH_LOG_SINCE_KEY = "fetch_log_since";
+function fetchEntry(args) {
+  return { at: (/* @__PURE__ */ new Date()).toISOString(), project: args.project, name: args.name, via: args.via };
+}
+var isModelLoad = (f) => f.via === void 0 || f.via !== "show";
+function appendFetchLog(dataDir, entry) {
+  try {
+    if (!existsSync(dataDir)) return;
+    appendFileSync(fetchLogPath(dataDir), JSON.stringify(entry) + "\n", { encoding: "utf8", mode: 384 });
+  } catch {
+  }
+}
+function readFetchLog(dataDir) {
+  return readJsonl(fetchLogPath(dataDir));
+}
+var CONVERSION_WINDOW_MS = 30 * 60 * 1e3;
+function conversion(hints, fetches, opts = {}) {
+  const windowMs = opts.windowMs ?? CONVERSION_WINDOW_MS;
+  const since = opts.since ?? null;
+  const at = (s) => Date.parse(s);
+  const inRange = (s) => since === null || at(s) >= at(since);
+  const shortlists = hints.filter((e) => isPromptEntry(e) && e.fired && inRange(e.at));
+  const counted = fetches.filter((f) => inRange(f.at));
+  const loads = counted.filter(isModelLoad);
+  const credits = (s, f) => s.hinted.includes(f.name) && at(f.at) >= at(s.at) && at(f.at) - at(s.at) <= windowMs;
+  const converted = shortlists.filter((s) => loads.some((f) => credits(s, f))).length;
+  const hinted = loads.filter((f) => shortlists.some((s) => credits(s, f)));
+  const projectMatched = hinted.filter((f) => f.project !== "unknown" && shortlists.some((s) => credits(s, f) && s.project === f.project)).length;
+  const byVia = {};
+  for (const f of counted) {
+    const via = f.via ?? "mcp";
+    byVia[via] = (byVia[via] ?? 0) + 1;
+  }
+  return {
+    since,
+    shortlists: shortlists.length,
+    converted,
+    loads: loads.length,
+    hintedFirst: hinted.length,
+    byVia,
+    projectMatched
+  };
+}
+
+// src/skills/prompt-filter.ts
+var SYSTEM_TAG = /^\s*<(task-notification|system-reminder|local-command-caveat|local-command-stdout|command-name|command-message)\b/i;
+var PROGRAM_OUTPUT = [
+  /^\s*Traceback \(most recent call last\)/,
+  /^\s*(INFO|DEBUG|WARN(ING)?|ERROR|FATAL|TRACE)[: ]/,
+  /^\s*\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}/,
+  // timestamped log line
+  /^\s*\(Use `node --trace-warnings/,
+  /^\s*\(node:\d+\) /,
+  // node process warning
+  /^\s*at \S+ \(.+:\d+:\d+\)\s*$/,
+  // bare stack frame
+  /^\s*\{\s*"[^"]+"\s*:/
+  // a JSON object
+];
+function isMachinePrompt(prompt) {
+  if (SYSTEM_TAG.test(prompt)) return true;
+  const firstLine = prompt.trimStart().split("\n", 1)[0] ?? "";
+  return PROGRAM_OUTPUT.some((re) => re.test(firstLine));
+}
+function isBarePrompt(prompt) {
+  return prompt.trim().split(/\s+/).filter(Boolean).length < 2;
+}
+var skipPrompt = (prompt) => isBarePrompt(prompt) || isMachinePrompt(prompt);
 
 // src/safety/fts.ts
 function toFtsQuery(raw) {
@@ -781,13 +932,23 @@ function toFtsQuery(raw) {
 // src/search/hybrid.ts
 var RRF_K = 60;
 var ARM_LIMIT = 50;
+var VEC_ARM_LIMIT = ARM_LIMIT * 8;
 var clampLimit = (n) => Math.min(Math.max(Math.trunc(n ?? 10), 1), 100);
 function searchSkills(db, queryText, queryVector, opts = {}) {
   return fuse(db, {
-    vecSql: `SELECT v.skill_id AS id, v.distance,
-                    ROW_NUMBER() OVER (ORDER BY v.distance) AS rank
-               FROM skills_vec v
-              WHERE v.embedding MATCH :qvec AND k = ${ARM_LIMIT}`,
+    // A skill is scored by its closest chunk, not by an average: the whole point of
+    // indexing sentences separately is that one matching trigger should count for as
+    // much as if the description said nothing else.
+    // MATERIALIZED is load-bearing: without it SQLite folds the aggregate into the
+    // vec0 scan, and vec0 rejects any KNN query carrying more than a bare
+    // `ORDER BY distance`.
+    vecSql: `WITH knn AS MATERIALIZED (
+               SELECT v.skill_id AS id, v.distance AS distance
+                 FROM skills_vec v
+                WHERE v.embedding MATCH :qvec AND k = ${VEC_ARM_LIMIT})
+             SELECT id, min(distance) AS distance,
+                    ROW_NUMBER() OVER (ORDER BY min(distance)) AS rank
+               FROM knn GROUP BY id`,
     lexSql: `SELECT f.rowid AS id,
                     ROW_NUMBER() OVER (ORDER BY f.rank) AS rank
                FROM skills_fts f
@@ -862,7 +1023,7 @@ var SqliteBackend = class {
   async upsertSkill(input) {
     const res = await pushSkill(
       this.db,
-      { model: input.embeddingModel, dim: input.vector.length, embed: async () => [input.vector] },
+      input.embedder,
       input.source,
       {
         scope: input.scope,
@@ -893,6 +1054,12 @@ var SqliteBackend = class {
   async recordFetch(id) {
     recordFetch(this.db, asNumber(id));
   }
+  async getMeta(key) {
+    return getMeta(this.db, key);
+  }
+  async setMetaIfAbsent(key, value) {
+    setMetaIfAbsent(this.db, key, value);
+  }
   async skillFiles(id) {
     const rows = this.db.prepare("SELECT path, content, encoding, bytes FROM skill_files WHERE skill_id = ? ORDER BY path").all(asNumber(id));
     return rows.map((r) => ({
@@ -903,8 +1070,16 @@ var SqliteBackend = class {
     }));
   }
   async nearestSkillDistance(vector) {
-    const row = this.db.prepare("SELECT distance FROM skills_vec WHERE embedding MATCH ? AND k = 1").get(vector);
-    return row ? Number(row.distance) : null;
+    const row = this.db.prepare(
+      `WITH knn AS MATERIALIZED (
+           SELECT v.skill_id AS skill_id, v.distance AS distance
+             FROM skills_vec v
+            WHERE v.embedding MATCH ? AND k = ${VEC_ARM_LIMIT})
+         SELECT min(knn.distance) AS distance
+           FROM knn JOIN skills s ON s.id = knn.skill_id
+          WHERE s.enabled = 1`
+    ).get(vector);
+    return row && row.distance !== null ? Number(row.distance) : null;
   }
   async lexicalSkillRank(query, limit) {
     const fts = toFtsQuery(query);
@@ -924,6 +1099,17 @@ var SqliteBackend = class {
       distance: h.distance
     }));
   }
+  async enabledSkillCount() {
+    const row = this.db.prepare("SELECT count(*) AS c FROM skills WHERE enabled = 1").get();
+    return Number(row.c);
+  }
+  async fusedSkillRank(query, vector, limit) {
+    return searchSkills(this.db, query, vector, { limit }).map((h) => ({
+      id: h.id,
+      score: h.score,
+      distance: h.distance
+    }));
+  }
   async skillStats() {
     const rows = this.db.prepare("SELECT name, fetched_count, last_fetched_at FROM skills ORDER BY fetched_count DESC, name").all();
     return rows.map((r) => ({
@@ -932,11 +1118,14 @@ var SqliteBackend = class {
       lastFetchedAt: r.last_fetched_at
     }));
   }
-  async replaceVector(id, vector, embeddingModel) {
+  async replaceVectors(id, vectors, embeddingModel) {
     const n = asNumber(id);
     transaction(this.db, () => {
       this.db.prepare("DELETE FROM skills_vec WHERE skill_id = ?").run(rowid(n));
-      this.db.prepare("INSERT INTO skills_vec(skill_id, embedding) VALUES (?,?)").run(rowid(n), vector);
+      const ins = this.db.prepare(
+        "INSERT INTO skills_vec(chunk_id, skill_id, chunk_index, embedding) VALUES (?,?,?,?)"
+      );
+      vectors.forEach((v, i) => ins.run(chunkRowid(n, i), rowid(n), rowid(i), v));
       this.db.prepare("UPDATE skills SET embedding_model = ? WHERE id = ?").run(embeddingModel, n);
       this.db.prepare(`INSERT OR REPLACE INTO meta(k, v) VALUES ('embedding_model', ?)`).run(embeddingModel);
     });
@@ -1198,6 +1387,7 @@ async function importFromClaudeMem(db, embedder2, sourcePath, opts = {}) {
 // src/cli.ts
 var config = loadConfig();
 var embedder = new LocalEmbeddingProvider();
+var BOOLEAN_FLAGS = /* @__PURE__ */ new Set(["force", "untrusted", "version", "help", "json"]);
 function parseArgs(argv) {
   const positional = [];
   const flags = {};
@@ -1208,9 +1398,11 @@ function parseArgs(argv) {
       continue;
     }
     const eq = a.indexOf("=");
-    if (eq !== -1) flags[a.slice(2, eq)] = a.slice(eq + 1);
-    else if (argv[i + 1] && !argv[i + 1].startsWith("--")) flags[a.slice(2)] = argv[++i];
-    else flags[a.slice(2)] = true;
+    const name = eq !== -1 ? a.slice(2, eq) : a.slice(2);
+    if (eq !== -1) flags[name] = a.slice(eq + 1);
+    else if (BOOLEAN_FLAGS.has(name)) flags[name] = true;
+    else if (argv[i + 1] && !argv[i + 1].startsWith("--")) flags[name] = argv[++i];
+    else flags[name] = true;
   }
   return { positional, flags };
 }
@@ -1219,14 +1411,16 @@ var VERSION = "0.1.0";
 var USAGE = `cmv \u2014 claude-mem-vec v${VERSION}
 
   skills push <dir...>     Add or update skills (--scope project --project X --tags a,b --force)
+                           --untrusted marks them as third-party in hints and listings
   skills list              List registered skills (--scope --project)
   skills show <name>       Show one skill
   skills search <query>    Search the registry
-  skills why <prompt>      Explain which skills would be hinted, and why
+  skills why <prompt>      Explain which skills would be hinted, and why (--json)
   skills pull <name> [dir] Write a skill to .claude/skills/<name>/
   skills rm <name>
   skills enable|disable <name>
   skills stats             Fetch counts per skill
+  skills hubs              Skills that get shortlisted on everything, and their rank weight
   skills dupes             Find skills that say the same thing under different names
   skills diff <name> <dir> Show what pushing <dir> would change (review before --force)
   reindex                  Re-embed every skill with the current model
@@ -1257,24 +1451,26 @@ async function cmdPush(dirs, flags) {
   for (const dir of targets) {
     try {
       const src = readSkillDir(dir);
-      const vector = (await embedder.embed([`${src.frontmatter.name}
-${src.frontmatter.description}`]))[0];
-      if (!vector) throw new Error(`embedding provider returned no vector for ${src.frontmatter.name}`);
       const res = await backend.upsertSkill({
         source: src,
-        vector,
-        embeddingModel: embedder.model,
+        embedder,
         scope,
         project,
         tags: tags ?? src.frontmatter.tags,
         origin: dir,
-        sourceType: "local",
+        // Skills fetched from a third-party catalogue are marked so the hint block
+        // can label them: their descriptions are strangers' text rendered next to
+        // system content, and `local` claims a provenance a clone does not have.
+        sourceType: flags["untrusted"] === true ? "imported" : "local",
         force: flags["force"] === true
       });
       const shadow = res.shadowsGlobal ? "  [shadows a global skill]" : "";
       console.log(`${res.status.padEnd(9)} ${res.name} v${res.version}${shadow}`);
       if (res.status !== "unchanged") {
-        const dupes = await findDuplicates(backend, src, vector);
+        const [vector] = await embedder.embed(
+          skillChunks(src.frontmatter.name, src.frontmatter.description).slice(0, 1)
+        );
+        const dupes = vector ? await findDuplicates(backend, src, vector) : [];
         if (dupes.length > 0) console.error(formatDuplicateWarning(res.name, dupes));
       }
     } catch (err) {
@@ -1294,15 +1490,14 @@ async function cmdReindex() {
     return;
   }
   console.log(`re-embedding ${skills.length} skills with ${embedder.model}`);
-  const vectors = await embedder.embed(skills.map((k) => `${k.name}
-${k.description}`));
-  for (const [i, skill] of skills.entries()) {
-    await backend.replaceVector(skill.id, vectors[i], embedder.model);
+  for (const skill of skills) {
+    const vectors = await embedder.embed(skillChunks(skill.name, skill.description));
+    await backend.replaceVectors(skill.id, vectors, embedder.model);
   }
   console.log(`reindexed ${skills.length} skills`);
   await backend.close();
 }
-function cmdLog(args) {
+async function cmdLog(args) {
   const limit = Math.min(Math.max(Number(args[0]) || 20, 1), 500);
   const entries = readHintLog(config.dataDir, limit);
   if (entries.length === 0) {
@@ -1319,12 +1514,55 @@ function cmdLog(args) {
       console.log(`    injected: ${e.hinted.join(", ")}`);
     } else if (e.nearMisses.length > 0) {
       const near = e.nearMisses.map((m) => `${m.name} ${m.distance.toFixed(3)}`).join(", ");
-      console.log(`    nearest (gate ${e.threshold}): ${near}`);
+      console.log(`    nearest (gate ${e.threshold.toFixed(3)}): ${near}`);
     }
   }
   const fired = entries.filter((e) => e.fired).length;
   console.log(`
 ${fired} of ${entries.length} prompts got a hint  \xB7  ${logPath(config.dataDir)}`);
+  const backend = await open();
+  const since = await backend.getMeta(FETCH_LOG_SINCE_KEY);
+  await backend.close();
+  if (since === null) {
+    console.log("conversion: load logging has not started yet, so the rate is not measurable");
+    console.log("  (it starts the first time the MCP server, the Skill-tool hook, skills pull or skills show runs on this build)");
+    return;
+  }
+  const c = conversion(readHintLog(config.dataDir, 1e5), readFetchLog(config.dataDir), { since });
+  const pct = (n, d) => d === 0 ? "n/a" : `${(n / d * 100).toFixed(1)}%`;
+  const byVia = ["mcp", "skill", "pull", "show"].map((v) => `${v} ${c.byVia[v] ?? 0}`).join(", ");
+  console.log(`conversion since ${since.slice(0, 16).replace("T", " ")} (when load logging began):`);
+  console.log(`  ${c.shortlists} shortlists  \xB7  ${c.loads} loads (${byVia})  \xB7  ${fetchLogPath(config.dataDir)}`);
+  console.log(`  ${c.hintedFirst} of ${c.loads} loads were hinted first (${pct(c.hintedFirst, c.loads)})`);
+  console.log(`  ${c.converted} of ${c.shortlists} shortlists were followed by a load they named within 30 min (${pct(c.converted, c.shortlists)})`);
+  if (c.hintedFirst > 0) {
+    console.log(`  project matched on ${c.projectMatched} of ${c.hintedFirst} credited loads`);
+  }
+}
+async function noteFetch(backend, skillId, name, via) {
+  const at = (/* @__PURE__ */ new Date()).toISOString();
+  await backend.setMetaIfAbsent(FETCH_LOG_SINCE_KEY, at);
+  if (via !== "show") await backend.recordFetch(skillId);
+  appendFetchLog(config.dataDir, fetchEntry({ project: projectFromCwd(process.cwd()), name, via }));
+}
+function cmdHubs() {
+  const entries = readHintLog(config.dataDir, 1e5);
+  const shares = hubShares(entries);
+  const fired = entries.filter((e) => !e.prompt.startsWith("[tool:") && e.fired).length;
+  if (shares.length === 0) {
+    console.log("no fired shortlists in the log yet");
+    return;
+  }
+  console.log(`over ${fired} fired shortlists${fired < HUB_MIN_SAMPLE ? ` (weights apply from ${HUB_MIN_SAMPLE})` : ""}:
+`);
+  console.log(`  ${"skill".padEnd(36)} ${"fires".padStart(5)}  ${"share".padStart(5)}  weight`);
+  for (const s of shares.slice(0, 25)) {
+    console.log(
+      `  ${s.name.padEnd(36)} ${String(s.fires).padStart(5)}  ${(s.share * 100).toFixed(0).padStart(4)}%  ${s.weight.toFixed(2)}`
+    );
+  }
+  console.log("\nweight multiplies the fused rank score; 1.00 is no change. CMV_HUB_DEMOTE=off disables it.");
+  console.log("a skill you never want offered: cmv skills disable <name>");
 }
 async function cmdDoctor() {
   const line = (ok, label, detail) => {
@@ -1366,7 +1604,9 @@ async function cmdDoctor() {
         headers: { "x-cmv-token": token },
         signal: AbortSignal.timeout(3e3)
       });
-      line(res.ok, "worker", res.ok ? `responding on ${config.workerPort}` : `HTTP ${res.status}`);
+      const health = res.ok ? await res.json() : null;
+      const note = health?.stale === true ? `responding on ${config.workerPort} \u2014 running an older build, retires on its next request` : `responding on ${config.workerPort}`;
+      line(res.ok, "worker", res.ok ? note : `HTTP ${res.status}`);
     } catch {
       line(false, "worker", `not responding on ${config.workerPort} (restarts on next prompt)`);
     }
@@ -1386,21 +1626,64 @@ async function cmdImport(flags) {
     `imported ${stats.observations} observations across ${stats.sessions} sessions (${stats.skipped} already present, ${stats.redacted} had secrets redacted)`
   );
 }
-async function cmdWhy(prompt) {
+async function cmdWhy(prompt, json = false) {
   if (!prompt.trim()) throw new Error('usage: cmv skills why "<prompt>"');
-  const backend = await open();
-  const hints = await findHints(backend, embedder, prompt, {
-    project: projectFromCwd(process.cwd())
-  });
-  console.log(`prompt: ${JSON.stringify(prompt)}
+  if (!json) console.log(`prompt: ${JSON.stringify(prompt)}
 `);
+  if (skipPrompt(prompt)) {
+    if (json) {
+      console.log(JSON.stringify({ skipped: true, hints: [] }));
+      return;
+    }
+    console.log("  a single word, or machine output (a system tag, a log line, a traceback) \u2014 the hook skips it");
+    return;
+  }
+  const backend = await open();
+  const weights = config.hubDemote ? hubWeightsFromLog(config.dataDir) : /* @__PURE__ */ new Map();
+  const decision = await decideHints(backend, embedder, prompt, {
+    project: projectFromCwd(process.cwd()),
+    maxDistance: config.hintMaxDistance,
+    hubWeights: weights,
+    margin: config.hintMargin,
+    // The worker passes config.hintLimit (worker/server.ts); this omitted it and fell
+    // back to DEFAULT_HINT_LIMIT, so `why` reported 8 entries while the hook injected
+    // CMV_SKILL_HINT_LIMIT of them. A command whose whole job is "explain what would
+    // be hinted" has to read the same knobs the hinting path reads.
+    limit: config.hintLimit
+  });
+  const hints = decision.hints;
+  const skillCount = await backend.enabledSkillCount();
+  const gate = config.hintMaxDistance ?? maxDistanceFor(skillCount);
+  if (json) {
+    console.log(JSON.stringify({
+      skipped: false,
+      gate,
+      cutoff: decision.cutoff,
+      nearest: decision.nearest,
+      hints: hints.map((h) => ({
+        name: h.name,
+        description: h.description,
+        distance: h.distance,
+        score: h.score,
+        untrusted: h.untrusted,
+        shadowsGlobal: h.shadowsGlobal
+      }))
+    }));
+    await backend.close();
+    return;
+  }
   if (hints.length === 0) {
     console.log("  no skills pass the relevance gate \u2014 nothing would be injected");
   } else {
-    console.log(`  gate: nearest distance ${hints[0]?.distance?.toFixed(4) ?? "n/a"} <= ${config.hintMaxDistance}`);
-    console.log("  would inject, ranked by BM25:");
+    console.log(`  gate: ${gate.toFixed(4)} at ${skillCount} skills; each entry below passes it on its own`);
+    if (decision.cutoff < gate) {
+      console.log(`  cutoff: ${decision.cutoff.toFixed(4)} \u2014 nearest ${decision.nearest?.toFixed(4)} + margin ${config.hintMargin}; entries must be within reach of the leader, not merely under the gate`);
+    }
+    console.log("  would inject, ranked by RRF over both arms (\xD7 hub weight):");
     for (const h of hints) {
-      console.log(`    ${h.name.padEnd(20)} score=${h.score.toFixed(4)}`);
+      const w = weights.get(h.name);
+      const weighted = w === void 0 ? "" : `  \xD7${w.toFixed(2)}`;
+      console.log(`    ${h.name.padEnd(28)} distance=${h.distance?.toFixed(4) ?? "n/a"}  score=${h.score.toFixed(4)}${weighted}`);
     }
   }
   const v = (await embedder.embed([prompt]))[0];
@@ -1408,7 +1691,7 @@ async function cmdWhy(prompt) {
     console.log("\n  nearest by vector distance (what the gate reads):");
     for (const hit of await backend.vectorSkillRank(v, 6)) {
       const skill = await backend.getSkillById(hit.id);
-      const mark = (hit.distance ?? 1) <= config.hintMaxDistance ? "+" : "-";
+      const mark = (hit.distance ?? 1) <= gate ? "+" : "-";
       console.log(`   ${mark} ${(skill?.name ?? "?").padEnd(20)} distance=${hit.distance?.toFixed(4) ?? "n/a"}`);
     }
   }
@@ -1425,10 +1708,7 @@ async function main() {
     console.log(USAGE);
     return;
   }
-  if (group === "log") {
-    cmdLog(rest.length ? rest : positional.slice(1));
-    return;
-  }
+  if (group === "log") return cmdLog(rest.length ? rest : positional.slice(1));
   if (group === "doctor") return cmdDoctor();
   if (group === "reindex") return cmdReindex();
   if (group === "import") return cmdImport(flags);
@@ -1443,7 +1723,9 @@ async function main() {
     case "push":
       return cmdPush(rest, flags);
     case "why":
-      return cmdWhy(rest.join(" "));
+      return cmdWhy(rest.join(" "), flags["json"] === true);
+    case "hubs":
+      return cmdHubs();
     case "list": {
       const backend = await open();
       const rows = await backend.listSkills({
@@ -1480,6 +1762,7 @@ async function main() {
 checksum: ${skill.checksum.slice(0, 16)}
 `);
       console.log(skill.body);
+      await noteFetch(backend, skill.id, skill.name, "show");
       await backend.close();
       return;
     }
@@ -1512,6 +1795,7 @@ checksum: ${skill.checksum.slice(0, 16)}
       }
       const dest = rest[1] ?? join5(process.cwd(), ".claude", "skills", skill.name);
       for (const f of await materializeSkill(backend, skill.id, dest)) console.log(`wrote ${f}`);
+      await noteFetch(backend, skill.id, skill.name, "pull");
       await backend.close();
       return;
     }

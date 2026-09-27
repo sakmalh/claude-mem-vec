@@ -3,6 +3,7 @@ import type { Db } from '../db/open.ts';
 import { rowid, transaction } from '../db/open.ts';
 import type { EmbeddingProvider } from '../embed/index.ts';
 import { LIMITS } from './limits.ts';
+import { chunkRowid, skillChunks } from './chunks.ts';
 import type { SkillSource } from './read.ts';
 
 export type Scope = 'global' | 'project';
@@ -55,8 +56,9 @@ export class SkillBodyChangedError extends Error {
 }
 
 /** Embedded text is name + description only — see the note in docs/decisions. */
-const embeddingTextFor = (name: string, description: string): string =>
-  `${name}\n${description}`;
+/** Retrieval keys for a skill. Several per skill — see skills/chunks.ts. */
+const embeddingTextsFor = (name: string, description: string): string[] =>
+  skillChunks(name, description);
 
 /** Content identity for a skill, including its attachments. */
 export const skillChecksum = (src: SkillSource): string => {
@@ -105,8 +107,11 @@ export async function pushSkill(
     throw new SkillBodyChangedError(name);
   }
 
-  const vector = (await embedder.embed([embeddingTextFor(name, description)]))[0];
-  if (!vector) throw new Error(`Embedding provider returned no vector for skill "${name}"`);
+  const chunks = embeddingTextsFor(name, description);
+  const vectors = await embedder.embed(chunks);
+  if (vectors.length !== chunks.length || vectors.some((v) => !v)) {
+    throw new Error(`Embedding provider returned no vector for skill "${name}"`);
+  }
   const version = existing ? Number(existing.version) + 1 : 1;
 
   const result = transaction(db, () => {
@@ -142,17 +147,24 @@ export async function pushSkill(
     ).run(id, version - LIMITS.retainedVersions);
 
     db.prepare('DELETE FROM skill_files WHERE skill_id=?').run(id);
+    // node:sqlite binds a zero-length Buffer as NULL, so a skill carrying an empty
+    // file (a Python package's __init__.py, say) would trip the NOT NULL constraint
+    // and abort the whole push. COALESCE turns that back into the empty blob it is.
     const insFile = db.prepare(
-      'INSERT INTO skill_files(skill_id,path,content,encoding,bytes) VALUES (?,?,?,?,?)',
+      `INSERT INTO skill_files(skill_id,path,content,encoding,bytes)
+       VALUES (?,?,COALESCE(?, X''),?,?)`,
     );
     for (const f of src.files) {
       insFile.run(id, f.path, f.content, f.encoding, f.content.byteLength);
     }
 
-    // vec0 has no foreign keys, so its rows are replaced by hand. The rowid must
-    // be a BigInt: node:sqlite binds plain numbers as REAL and vec0 rejects those.
+    // vec0 has no foreign keys, so its rows are replaced by hand. Ids must be
+    // BigInt: node:sqlite binds plain numbers as REAL and vec0 rejects those.
     db.prepare('DELETE FROM skills_vec WHERE skill_id = ?').run(rowid(id));
-    db.prepare('INSERT INTO skills_vec(skill_id, embedding) VALUES (?,?)').run(rowid(id), vector);
+    const insVec = db.prepare(
+      'INSERT INTO skills_vec(chunk_id, skill_id, chunk_index, embedding) VALUES (?,?,?,?)',
+    );
+    vectors.forEach((v, i) => insVec.run(chunkRowid(id, i), rowid(id), rowid(i), v));
     return id;
   });
 
@@ -230,4 +242,18 @@ export function recordFetch(db: Db, id: number): void {
   db.prepare(
     'UPDATE skills SET fetched_count = fetched_count + 1, last_fetched_at = ? WHERE id = ?',
   ).run(new Date().toISOString(), id);
+}
+
+/** A value from the `meta` table, which also holds the schema version and model name. */
+export function getMeta(db: Db, key: string): string | null {
+  const row = db.prepare('SELECT v FROM meta WHERE k = ?').get(key) as { v: string } | undefined;
+  return row?.v ?? null;
+}
+
+/**
+ * Write-once. INSERT OR IGNORE is atomic, so two processes racing to set the same
+ * key (two Claude Code windows, two MCP servers) leave exactly one value.
+ */
+export function setMetaIfAbsent(db: Db, key: string, value: string): void {
+  db.prepare('INSERT OR IGNORE INTO meta(k, v) VALUES (?, ?)').run(key, value);
 }

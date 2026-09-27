@@ -1,10 +1,11 @@
 import type { Db } from '../db/open.ts';
 import { assertEmbeddingModel, openDb, rowid, transaction } from '../db/open.ts';
 import { toFtsQuery } from '../safety/fts.ts';
-import { searchSkills } from '../search/hybrid.ts';
+import { searchSkills, VEC_ARM_LIMIT } from '../search/hybrid.ts';
+import { chunkRowid } from '../skills/chunks.ts';
 import {
-  getSkill, getSkillById, listSkills, pushSkill, recordFetch, removeSkill, setEnabled,
-  type SkillRow,
+  getMeta, getSkill, getSkillById, listSkills, pushSkill, recordFetch, removeSkill,
+  setEnabled, setMetaIfAbsent, type SkillRow,
 } from '../skills/registry.ts';
 import type {
   ListFilter, ScoredId, SkillId, SkillStat, StorageBackend, StoredFile,
@@ -43,7 +44,7 @@ export class SqliteBackend implements StorageBackend {
   async upsertSkill(input: UpsertSkillInput): Promise<UpsertSkillResult> {
     const res = await pushSkill(
       this.db,
-      { model: input.embeddingModel, dim: input.vector.length, embed: async () => [input.vector] },
+      input.embedder,
       input.source,
       {
         scope: input.scope,
@@ -81,6 +82,14 @@ export class SqliteBackend implements StorageBackend {
     recordFetch(this.db, asNumber(id));
   }
 
+  async getMeta(key: string): Promise<string | null> {
+    return getMeta(this.db, key);
+  }
+
+  async setMetaIfAbsent(key: string, value: string): Promise<void> {
+    setMetaIfAbsent(this.db, key, value);
+  }
+
   async skillFiles(id: SkillId): Promise<StoredFile[]> {
     const rows = this.db
       .prepare('SELECT path, content, encoding, bytes FROM skill_files WHERE skill_id = ? ORDER BY path')
@@ -94,10 +103,21 @@ export class SqliteBackend implements StorageBackend {
   }
 
   async nearestSkillDistance(vector: Float32Array): Promise<number | null> {
+    // Every chunk, matching how ranking scores a skill. KNN runs over chunks rather
+    // than skills, so the nearest row may belong to a disabled one: over-fetch and
+    // filter rather than trusting the first hit.
     const row = this.db
-      .prepare('SELECT distance FROM skills_vec WHERE embedding MATCH ? AND k = 1')
-      .get(vector) as { distance: number } | undefined;
-    return row ? Number(row.distance) : null;
+      .prepare(
+        `WITH knn AS MATERIALIZED (
+           SELECT v.skill_id AS skill_id, v.distance AS distance
+             FROM skills_vec v
+            WHERE v.embedding MATCH ? AND k = ${VEC_ARM_LIMIT})
+         SELECT min(knn.distance) AS distance
+           FROM knn JOIN skills s ON s.id = knn.skill_id
+          WHERE s.enabled = 1`,
+      )
+      .get(vector) as { distance: number | null } | undefined;
+    return row && row.distance !== null ? Number(row.distance) : null;
   }
 
   async lexicalSkillRank(query: string, limit: number): Promise<ScoredId[]> {
@@ -123,6 +143,19 @@ export class SqliteBackend implements StorageBackend {
     }));
   }
 
+  async enabledSkillCount(): Promise<number> {
+    const row = this.db.prepare('SELECT count(*) AS c FROM skills WHERE enabled = 1').get() as { c: number };
+    return Number(row.c);
+  }
+
+  async fusedSkillRank(query: string, vector: Float32Array, limit: number): Promise<ScoredId[]> {
+    return searchSkills(this.db, query, vector, { limit }).map((h) => ({
+      id: h.id,
+      score: h.score,
+      distance: h.distance,
+    }));
+  }
+
   async skillStats(): Promise<SkillStat[]> {
     const rows = this.db
       .prepare('SELECT name, fetched_count, last_fetched_at FROM skills ORDER BY fetched_count DESC, name')
@@ -134,12 +167,15 @@ export class SqliteBackend implements StorageBackend {
     }));
   }
 
-  async replaceVector(id: SkillId, vector: Float32Array, embeddingModel: string): Promise<void> {
+  async replaceVectors(id: SkillId, vectors: readonly Float32Array[], embeddingModel: string): Promise<void> {
     const n = asNumber(id);
     transaction(this.db, () => {
-      // vec0 has no upsert, and no foreign key to cascade the old row away.
+      // vec0 has no upsert, and no foreign key to cascade the old rows away.
       this.db.prepare('DELETE FROM skills_vec WHERE skill_id = ?').run(rowid(n));
-      this.db.prepare('INSERT INTO skills_vec(skill_id, embedding) VALUES (?,?)').run(rowid(n), vector);
+      const ins = this.db.prepare(
+        'INSERT INTO skills_vec(chunk_id, skill_id, chunk_index, embedding) VALUES (?,?,?,?)',
+      );
+      vectors.forEach((v, i) => ins.run(chunkRowid(n, i), rowid(n), rowid(i), v));
       this.db.prepare('UPDATE skills SET embedding_model = ? WHERE id = ?').run(embeddingModel, n);
       this.db
         .prepare(`INSERT OR REPLACE INTO meta(k, v) VALUES ('embedding_model', ?)`)

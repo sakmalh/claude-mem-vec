@@ -10,6 +10,12 @@ const RRF_K = 60;
 /** Candidates pulled from each arm before fusion. */
 const ARM_LIMIT = 50;
 
+/**
+ * The skill vector arm searches chunks, several per skill, so it must over-fetch to
+ * come back with ARM_LIMIT distinct skills. See skills/chunks.ts.
+ */
+export const VEC_ARM_LIMIT = ARM_LIMIT * 8;
+
 export interface SearchHit {
   readonly id: number;
   readonly score: number;
@@ -78,10 +84,19 @@ export function searchSkills(
   opts: SearchOptions = {},
 ): SearchHit[] {
   return fuse(db, {
-    vecSql: `SELECT v.skill_id AS id, v.distance,
-                    ROW_NUMBER() OVER (ORDER BY v.distance) AS rank
-               FROM skills_vec v
-              WHERE v.embedding MATCH :qvec AND k = ${ARM_LIMIT}`,
+    // A skill is scored by its closest chunk, not by an average: the whole point of
+    // indexing sentences separately is that one matching trigger should count for as
+    // much as if the description said nothing else.
+    // MATERIALIZED is load-bearing: without it SQLite folds the aggregate into the
+    // vec0 scan, and vec0 rejects any KNN query carrying more than a bare
+    // `ORDER BY distance`.
+    vecSql: `WITH knn AS MATERIALIZED (
+               SELECT v.skill_id AS id, v.distance AS distance
+                 FROM skills_vec v
+                WHERE v.embedding MATCH :qvec AND k = ${VEC_ARM_LIMIT})
+             SELECT id, min(distance) AS distance,
+                    ROW_NUMBER() OVER (ORDER BY min(distance)) AS rank
+               FROM knn GROUP BY id`,
     lexSql: `SELECT f.rowid AS id,
                     ROW_NUMBER() OVER (ORDER BY f.rank) AS rank
                FROM skills_fts f

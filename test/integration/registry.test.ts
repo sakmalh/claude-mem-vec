@@ -10,6 +10,7 @@ import {
   SkillBodyChangedError, setEnabled,
 } from '../../src/skills/registry.ts';
 import { materializeSkill } from '../../src/skills/materialize.ts';
+import { findHints, maxDistanceFor, CALIBRATED_MAX_DISTANCE } from '../../src/skills/hints.ts';
 import { SqliteBackend } from '../../src/storage/sqlite-backend.ts';
 import { searchSkills } from '../../src/search/hybrid.ts';
 import { UnsafePathError } from '../../src/safety/paths.ts';
@@ -149,4 +150,65 @@ test('disabled skills leave search but stay fetchable by name', async () => {
     assert.ok(!searchSkills(t.db, 'findable', null).some((h) => h.id === id));
     assert.ok(getSkill(t.db, 'theta'), 'disabled skill should still be fetchable');
   } finally { t.close(); }
+});
+
+test('a zero-byte file in a skill does not abort the push', async () => {
+  const t = tempDb();
+  try {
+    // node:sqlite binds a zero-length Buffer as NULL. Before the COALESCE guard
+    // this tripped skill_files.content NOT NULL and killed the whole push — and
+    // an empty __init__.py is ordinary in any skill that ships Python scripts.
+    const dir = makeSkill(t.dir, 'packaged', 'Ships python helpers.');
+    mkdirSync(join(dir, 'scripts'), { recursive: true });
+    writeFileSync(join(dir, 'scripts', 'run.py'), 'print("hi")\n');
+    writeFileSync(join(dir, 'scripts', '__init__.py'), '');
+
+    const res = await pushSkill(t.db, embedder, readSkillDir(dir), {});
+    assert.equal(res.status, 'created');
+
+    const files = await new SqliteBackend(t.db).skillFiles(res.id);
+    assert.equal(files.length, 2, 'the non-empty sibling must survive too');
+    const empty = files.find((f) => f.path === 'scripts/__init__.py');
+    assert.ok(empty, 'the empty file must still be stored');
+    assert.equal(empty.content.byteLength, 0);
+  } finally {
+    t.close();
+  }
+});
+
+test('the gate tightens as the registry grows', async () => {
+  // A gate on distance-to-nearest is not scale-invariant: more skills means more
+  // chances something lands close, so a constant tuned small turns into no gate at
+  // all once the registry is large. Measured on real prompts, 0.78 at 191 skills
+  // fired on 26 of 35 — "yes continue" included.
+  assert.equal(maxDistanceFor(19), CALIBRATED_MAX_DISTANCE, 'unchanged at the calibration size');
+  assert.ok(maxDistanceFor(191) < maxDistanceFor(19), 'a larger registry must gate harder');
+  assert.ok(maxDistanceFor(191) > maxDistanceFor(2000));
+
+  // The measured target: 0.66 at 191 skills, where the shortlist reaches 10/14
+  // recall for 54 median tokens (docs/shortlist.md). The block is filtered by the
+  // model, so the gate is tuned for recall, not precision.
+  assert.ok(Math.abs(maxDistanceFor(191) - 0.66) < 0.01, `got ${maxDistanceFor(191)}`);
+
+  // Clamped, so an empty or enormous registry cannot produce a nonsense gate.
+  assert.ok(maxDistanceFor(1) <= 0.85);
+  assert.ok(maxDistanceFor(10_000_000) >= 0.45);
+  assert.equal(maxDistanceFor(0), CALIBRATED_MAX_DISTANCE, 'an empty registry has nothing to scale to');
+});
+
+test('an explicit threshold still overrides the scaled one', async () => {
+  const t = tempDb();
+  try {
+    const dir = makeSkill(t.dir, 'gamma', 'Renders three-dimensional scenes in the browser.');
+    await pushSkill(t.db, embedder, readSkillDir(dir), {});
+    const backend = new SqliteBackend(t.db);
+
+    const wide = await findHints(backend, embedder, 'something completely unrelated', { maxDistance: 5 });
+    assert.equal(wide.length, 1, 'an absurdly wide override must let everything through');
+
+    const shut = await findHints(backend, embedder, 'render a 3d scene', { maxDistance: 0 });
+    assert.equal(shut.length, 0, 'a zero override must shut the gate');
+  } finally {
+    t.close();
+  }
 });

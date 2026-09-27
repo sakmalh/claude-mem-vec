@@ -15,7 +15,7 @@ const HOOK = fileURLToPath(new URL('../../src/hooks/dispatch.ts', import.meta.ur
  * with no worker listening, which is the state that broke claude-mem — its vector
  * layer failed silently for days rather than degrading cleanly.
  */
-async function runHook(stdin: string): Promise<{ stdout: string; code: number }> {
+async function runHook(stdin: string, extraEnv: Record<string, string> = {}): Promise<{ stdout: string; code: number }> {
   const dir = mkdtempSync(join(tmpdir(), 'cmv-hook-'));
   try {
     const child = run('node', [HOOK, 'UserPromptSubmit'], {
@@ -24,6 +24,7 @@ async function runHook(stdin: string): Promise<{ stdout: string; code: number }>
         CMV_DATA_DIR: dir,
         // A port nothing is listening on: the failure path under test.
         CMV_WORKER_PORT: '39999',
+        ...extraEnv,
       },
       timeout: 20_000,
     });
@@ -69,4 +70,16 @@ test('returns within the hook budget when the worker is unreachable', async () =
   await runHook('{"prompt":"turn this report into slides","cwd":"/tmp/p"}');
   // Process startup dominates; the point is that it does not hang on the socket.
   assert.ok(Date.now() - started < 15_000, `hook took ${Date.now() - started} ms`);
+});
+
+test('the block is hidden from the transcript by default, shown with CMV_HINT_SHOW', async () => {
+  const stdin = '{"prompt":"turn this report into slides","cwd":"/tmp/p"}';
+  const hidden = JSON.parse((await runHook(stdin)).stdout) as { suppressOutput: boolean; systemMessage?: string };
+  assert.equal(hidden.suppressOutput, true);
+  assert.equal(hidden.systemMessage, undefined);
+
+  const shown = JSON.parse((await runHook(stdin, { CMV_HINT_SHOW: '1' })).stdout) as { suppressOutput: boolean; systemMessage?: string };
+  assert.equal(shown.suppressOutput, false);
+  // Worker down, so nothing was offered — and an empty shortlist must not announce itself.
+  assert.equal(shown.systemMessage, undefined);
 });

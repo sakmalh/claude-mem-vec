@@ -14,8 +14,9 @@ var HINT_BLOCK_TAG = "available-skills";
 var FENCE = new RegExp(`<\\s*/?\\s*${HINT_BLOCK_TAG}\\s*/?\\s*>`, "gi");
 
 // src/skills/hints.ts
-var DEFAULT_MAX_DISTANCE = 0.78;
-var DEFAULT_HINT_LIMIT = 3;
+var DEFAULT_HINT_LIMIT = 8;
+var DEFAULT_ACTIVITY_HINT_LIMIT = 1;
+var DEFAULT_HINT_MARGIN = 0.25;
 
 // src/config.ts
 var int = (v, fallback) => {
@@ -44,9 +45,16 @@ function loadConfig(env = process.env) {
     skipTools: list(env["CMV_SKIP_TOOLS"], DEFAULT_SKIP_TOOLS),
     contextObservations: int(env["CMV_CONTEXT_OBSERVATIONS"], 30),
     hintLimit: int(env["CMV_SKILL_HINT_LIMIT"], DEFAULT_HINT_LIMIT),
-    hintMaxDistance: Number(env["CMV_SKILL_HINT_THRESHOLD"] ?? DEFAULT_MAX_DISTANCE),
+    hintMaxDistance: env["CMV_SKILL_HINT_THRESHOLD"] === void 0 ? void 0 : Number(env["CMV_SKILL_HINT_THRESHOLD"]),
+    hintMargin: env["CMV_SKILL_HINT_MARGIN"] === void 0 ? DEFAULT_HINT_MARGIN : int(env["CMV_SKILL_HINT_MARGIN"], DEFAULT_HINT_MARGIN),
+    // 0 disables mid-turn hinting entirely, which is the escape hatch for anyone who
+    // finds any interruption worse than a missed skill.
+    activityHintBudget: Number(env["CMV_ACTIVITY_HINT_BUDGET"] ?? 3),
+    activityHintLimit: Number(env["CMV_ACTIVITY_HINT_LIMIT"] ?? DEFAULT_ACTIVITY_HINT_LIMIT),
     excludedProjects: list(env["CMV_EXCLUDED_PROJECTS"], []),
-    hintLog: (env["CMV_HINT_LOG"] ?? "on").toLowerCase() !== "off"
+    hintLog: (env["CMV_HINT_LOG"] ?? "on").toLowerCase() !== "off",
+    hubDemote: (env["CMV_HUB_DEMOTE"] ?? "on").toLowerCase() !== "off",
+    hintShow: ["1", "on", "true"].includes((env["CMV_HINT_SHOW"] ?? "").toLowerCase())
   };
 }
 var projectFromCwd = (cwd) => cwd.split(/[\\/]/).filter(Boolean).pop() ?? "unknown";
@@ -62,17 +70,53 @@ function readToken(dataDir) {
   return existsSync(path) ? readFileSync(path, "utf8").trim() : null;
 }
 
+// src/skills/prompt-filter.ts
+var SYSTEM_TAG = /^\s*<(task-notification|system-reminder|local-command-caveat|local-command-stdout|command-name|command-message)\b/i;
+var PROGRAM_OUTPUT = [
+  /^\s*Traceback \(most recent call last\)/,
+  /^\s*(INFO|DEBUG|WARN(ING)?|ERROR|FATAL|TRACE)[: ]/,
+  /^\s*\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}/,
+  // timestamped log line
+  /^\s*\(Use `node --trace-warnings/,
+  /^\s*\(node:\d+\) /,
+  // node process warning
+  /^\s*at \S+ \(.+:\d+:\d+\)\s*$/,
+  // bare stack frame
+  /^\s*\{\s*"[^"]+"\s*:/
+  // a JSON object
+];
+function isMachinePrompt(prompt) {
+  if (SYSTEM_TAG.test(prompt)) return true;
+  const firstLine = prompt.trimStart().split("\n", 1)[0] ?? "";
+  return PROGRAM_OUTPUT.some((re) => re.test(firstLine));
+}
+function isBarePrompt(prompt) {
+  return prompt.trim().split(/\s+/).filter(Boolean).length < 2;
+}
+var skipPrompt = (prompt) => isBarePrompt(prompt) || isMachinePrompt(prompt);
+
 // src/hooks/dispatch.ts
 var HOOK_BUDGET_MS = 3e3;
+var ACTIVITY_BUDGET_MS = 1500;
+var MAX_RESPONSE_CHARS = 2e3;
+var ACTIVITY_TOOLS = /* @__PURE__ */ new Set(["Bash"]);
 var config = loadConfig();
-function emit(event, additionalContext) {
-  process.stdout.write(
-    JSON.stringify({
-      continue: true,
-      suppressOutput: true,
-      hookSpecificOutput: { hookEventName: event, additionalContext }
-    }) + "\n"
-  );
+var NOTHING = { context: "", hinted: [] };
+function emit(event, result) {
+  const out = {
+    continue: true,
+    suppressOutput: !config.hintShow,
+    hookSpecificOutput: { hookEventName: event, additionalContext: result.context }
+  };
+  if (config.hintShow && result.hinted.length > 0) {
+    out["systemMessage"] = `cmv shortlist: ${result.hinted.join(", ")}`;
+  }
+  process.stdout.write(JSON.stringify(out) + "\n");
+}
+function fromWorker(body) {
+  const context = typeof body.block === "string" ? body.block : "";
+  const hinted = Array.isArray(body.hints) ? body.hints.flatMap((h) => h && typeof h === "object" && typeof h.name === "string" ? [h.name] : []) : [];
+  return { context, hinted };
 }
 async function readStdin() {
   const chunks = [];
@@ -94,13 +138,14 @@ function startWorker() {
 }
 async function userPromptSubmit(input) {
   const prompt = input.prompt ?? "";
-  if (prompt.trim().length < 8) return "";
+  if (prompt.trim().length < 8) return NOTHING;
+  if (skipPrompt(prompt)) return NOTHING;
   const project = projectFromCwd(input.cwd ?? process.cwd());
-  if (config.excludedProjects.includes(project)) return "";
+  if (config.excludedProjects.includes(project)) return NOTHING;
   const token = readToken(config.dataDir);
   if (token === null) {
     startWorker();
-    return "";
+    return NOTHING;
   }
   const res = await fetch(
     `http://${config.workerHost}:${config.workerPort}/hints`,
@@ -111,21 +156,80 @@ async function userPromptSubmit(input) {
       signal: AbortSignal.timeout(HOOK_BUDGET_MS)
     }
   );
-  if (!res.ok) return "";
-  const body = await res.json();
-  return typeof body.block === "string" ? body.block : "";
+  if (!res.ok) return NOTHING;
+  return fromWorker(await res.json());
+}
+async function postToolUse(event, input) {
+  if (!input.session_id || !ACTIVITY_TOOLS.has(input.tool_name ?? "")) return NOTHING;
+  const failure = failureText(event, input);
+  if (failure === "") return NOTHING;
+  const project = projectFromCwd(input.cwd ?? process.cwd());
+  if (config.excludedProjects.includes(project)) return NOTHING;
+  const token = readToken(config.dataDir);
+  if (token === null) return NOTHING;
+  const res = await fetch(
+    `http://${config.workerHost}:${config.workerPort}/activity`,
+    {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-cmv-token": token },
+      body: JSON.stringify({
+        sessionId: input.session_id,
+        project,
+        toolName: input.tool_name,
+        toolInput: input.tool_input,
+        // Only the tail matters (errors land last) and the body cap is 256 KB.
+        toolResponse: failure.slice(-MAX_RESPONSE_CHARS)
+      }),
+      signal: AbortSignal.timeout(ACTIVITY_BUDGET_MS)
+    }
+  );
+  if (!res.ok) return NOTHING;
+  return fromWorker(await res.json());
+}
+function invokedSkillName(input) {
+  const raw = input.tool_input?.["skill"];
+  if (typeof raw !== "string") return null;
+  const bare = raw.trim().split(":").pop()?.trim() ?? "";
+  return bare === "" ? null : bare;
+}
+async function skillLoaded(input) {
+  const name = invokedSkillName(input);
+  if (name === null) return NOTHING;
+  const project = projectFromCwd(input.cwd ?? process.cwd());
+  if (config.excludedProjects.includes(project)) return NOTHING;
+  const token = readToken(config.dataDir);
+  if (token === null) return NOTHING;
+  await fetch(
+    `http://${config.workerHost}:${config.workerPort}/loaded`,
+    {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-cmv-token": token },
+      body: JSON.stringify({ name, project }),
+      signal: AbortSignal.timeout(ACTIVITY_BUDGET_MS)
+    }
+  );
+  return NOTHING;
+}
+function failureText(event, input) {
+  if (event === "PostToolUseFailure") {
+    if (input.is_interrupt === true) return "";
+    return typeof input.error === "string" ? input.error : "";
+  }
+  return typeof input.tool_response === "string" ? input.tool_response : "";
 }
 async function main() {
   const event = process.argv[2] ?? "UserPromptSubmit";
-  let context = "";
+  let result = NOTHING;
   try {
     const input = await readStdin();
-    if (event === "UserPromptSubmit") context = await userPromptSubmit(input);
+    if (event === "UserPromptSubmit") result = await userPromptSubmit(input);
+    else if (event === "PostToolUse" && input.tool_name === "Skill") result = await skillLoaded(input);
+    else if (event === "PostToolUse" || event === "PostToolUseFailure") result = await postToolUse(event, input);
   } catch {
-    context = "";
-    startWorkerQuietly();
+    result = NOTHING;
+    if (event === "UserPromptSubmit") startWorkerQuietly();
   }
-  emit(event, context);
+  emit(event, result);
 }
 function startWorkerQuietly() {
   try {
@@ -134,6 +238,6 @@ function startWorkerQuietly() {
   }
 }
 main().catch(() => {
-  emit(process.argv[2] ?? "UserPromptSubmit", "");
+  emit(process.argv[2] ?? "UserPromptSubmit", NOTHING);
   process.exit(0);
 });
